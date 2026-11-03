@@ -48,6 +48,7 @@ PROVIDER_ENVIRONMENT = {
         "OPENAI_COMPATIBLE_BASE_URL",
         "OPENAI_COMPATIBLE_API_KEY",
     ),
+    "openrouter": ("OPENROUTER_API_KEY",),
 }
 
 

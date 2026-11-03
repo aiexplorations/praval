@@ -225,6 +225,12 @@ def _openrouter_builder(config: Any) -> Any:
     return OpenRouterProvider(config)
 
 
+def _ollama_native_builder(config: Any) -> Any:
+    from .ollama_native import OllamaNativeProvider
+
+    return OllamaNativeProvider(config)
+
+
 def get_provider_registry() -> ProviderRegistry:
     """Return the process-wide provider registry."""
     global _global_registry
@@ -325,6 +331,13 @@ def register_default_providers(registry: ProviderRegistry) -> None:
         "openai-compatible",
         _openai_compatible_builder,
         aliases=("ollama", "vllm", "lmstudio", "llama-cpp", "local"),
+        default_model=None,
+        capabilities=local_capabilities,
+    )
+    registry.register_provider(
+        "ollama-native",
+        _ollama_native_builder,
+        aliases=("ollama-native",),
         default_model=None,
         capabilities=local_capabilities,
     )
@@ -434,6 +447,19 @@ def register_default_providers(registry: ProviderRegistry) -> None:
             model="gemini-3.1-pro-preview",
             endpoint="generateContent",
             capabilities=gemini_capabilities,
+        ),
+        ProviderProfile(
+            provider="ollama-native",
+            model="*",
+            local_preset="ollama-native",
+            endpoint="chat.completions",
+            capabilities=local_capabilities,
+            downgrade_policy="error",
+            notes=(
+                "Ollama native profile with context control. "
+                "Set provider_options={'context_tokens': 32768} to enable "
+                "per-request context window control via options.num_ctx."
+            ),
         ),
         ProviderProfile(
             provider="ollama",

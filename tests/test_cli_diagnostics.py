@@ -23,6 +23,7 @@ def test_doctor_json_has_stable_shape_and_never_prints_secrets(monkeypatch, caps
         "GEMINI_API_KEY": "gemini-secret-value",
         "OPENAI_COMPATIBLE_BASE_URL": "https://models.example.invalid/v1",
         "OPENAI_COMPATIBLE_API_KEY": "compatible-secret-value",
+        "OPENROUTER_API_KEY": "openrouter-secret-value",
     }
     for name, value in secrets.items():
         monkeypatch.setenv(name, value)
@@ -45,6 +46,10 @@ def test_doctor_json_has_stable_shape_and_never_prints_secrets(monkeypatch, caps
     assert report["providers"]["gemini"]["configured"] is True
     assert report["providers"]["openai_compatible"]["configured"] is True
     assert report["providers"]["openai"]["environment"] == {"OPENAI_API_KEY": True}
+    assert report["providers"]["openrouter"]["configured"] is True
+    assert report["providers"]["openrouter"]["environment"] == {
+        "OPENROUTER_API_KEY": True
+    }
     assert report["observability"]["tested_minor"] == "1.44"
     assert "opentelemetry-api" in report["observability"]["packages"]
     assert report["evaluation"]["core_available"] is True
@@ -66,6 +71,7 @@ def test_doctor_text_reports_status_without_treating_missing_keys_as_errors(
         "GOOGLE_API_KEY",
         "OPENAI_COMPATIBLE_BASE_URL",
         "OPENAI_COMPATIBLE_API_KEY",
+        "OPENROUTER_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -78,6 +84,7 @@ def test_doctor_text_reports_status_without_treating_missing_keys_as_errors(
     assert "Provider configuration:" in output
     assert "openai: not configured" in output
     assert "gemini: not configured" in output
+    assert "openrouter: not configured" in output
 
 
 def test_diagnostic_report_handles_feature_presence_and_gemini_alias(monkeypatch):
@@ -91,6 +98,27 @@ def test_diagnostic_report_handles_feature_presence_and_gemini_alias(monkeypatch
     assert report["providers"]["gemini"]["configured"] is True
     assert report["optional_features"]["pdf"]["available"] is True
     assert report["optional_features"]["mcp"]["available"] is False
+
+
+def test_diagnostic_report_includes_openrouter(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-123")
+    report = _diagnostic_report()
+
+    assert "openrouter" in report["providers"]
+    assert report["providers"]["openrouter"]["configured"] is True
+    assert report["providers"]["openrouter"]["environment"] == {
+        "OPENROUTER_API_KEY": True
+    }
+
+
+def test_diagnostic_report_openrouter_not_configured(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    report = _diagnostic_report()
+
+    assert report["providers"]["openrouter"]["configured"] is False
+    assert report["providers"]["openrouter"]["environment"] == {
+        "OPENROUTER_API_KEY": False
+    }
 
 
 def test_installation_source_classifies_wheel_editable_and_unknown():
