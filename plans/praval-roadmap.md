@@ -62,6 +62,17 @@ v0.8.4 makes a run correct. v0.8.5 makes it observable while it happens, stoppab
 - **Budgets.** Token and cost limits per agent, per tracked scope and per run, built on the meter: warn, stop the tool loop cleanly, or lower the reasoning level.
 - **Metering beyond chat.** Embeddings, transcription, speech and image generation.
 
+### Fixes
+
+Found on 2026-11-12 while checking walkthrough examples against the released 0.8.4 wheel from PyPI in a clean Python 3.13 environment.
+
+1. **Returned dictionaries do not reach other agents.** With `auto_broadcast=True`, a decorated agent's returned dictionary is broadcast on the agent's own channel (`src/praval/decorators.py:495`), not on the `start_agents()` startup channel. In a `start_agents()` run, no other agent receives it. `docs/sphinx/guide/core-concepts.md` and the published 0.8.4 core-concepts page state that the dictionary is broadcast as a new Spore. Use the channel that `broadcast()` resolves, or correct the documentation; add a test with two agents under `start_agents()`.
+2. **`UsageMeter.track()` misses Reef handler calls.** A meter opened around `start_agents()` and `wait_for_completion()` recorded no calls from handlers that called `chat()`; each agent's own `usage` meter recorded them. Handlers run through `executor.submit` (`src/praval/core/reef.py:1071`) without copying the `contextvars` context that `track()` sets (`src/praval/metering.py:262`). The usage metering guide says `track()` covers Praval worker threads. Propagate the context or document the limit.
+3. **Example 015 fails against the wheel.** `examples/015_hitl_tool_approval.py` replaces `openai.OpenAI` with a stub whose constructor rejects `max_retries`, which the OpenAI adapter now always passes (`src/praval/providers/openai.py:118`). The example is listed as an offline demo in `examples/manifest.toml`. Accept `**kwargs` in the stub and confirm why demo certification did not catch it.
+4. **The published documentation link returns 404.** `README.md:344` links to `https://pravalagents.com/docs/latest/`; only `https://www.pravalagents.com/docs/latest/` resolves. Fix the link or redirect the bare domain.
+
+The `praval-vajra-reference` Claude Code skill outside this repository also uses APIs that 0.8.4 does not export (`configure()`, `praval.tools.tool`, the old observability helpers); update it with these fixes.
+
 ### Ollama work order and interim setup
 
 Prioritize native context control before certifying local coding profiles. Claude's supplied probe loaded `qwen3.5:9b` at 32,768 tokens, then observed an OpenAI-compatible request reload it at 4,096 tokens. Native `/api/chat` with `options.num_ctx=32768` used 32,768 again. This is reported evidence from that setup; Praval has not reproduced the larger-context probe. The observed memory increase from 5.5 GB to 6.7 GB is not a general sizing rule.
