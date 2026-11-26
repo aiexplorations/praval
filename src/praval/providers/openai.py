@@ -10,7 +10,7 @@ import os
 import re
 import threading
 from collections import OrderedDict
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Tuple
 
 import openai
 
@@ -117,6 +117,8 @@ class OpenAIProvider:
                 client_kwargs["timeout"] = config.timeout
             client_kwargs["max_retries"] = sdk_max_retries(config)
             self.client = openai.OpenAI(**client_kwargs)
+            # Async client for native async providers
+            self.async_client = openai.AsyncOpenAI(**client_kwargs)
         except Exception as e:
             raise ProviderError(
                 f"Failed to initialize OpenAI client: {self._redact(str(e))}"
@@ -1683,4 +1685,195 @@ class OpenAIProvider:
             serialized_tool_calls=serialized_tool_calls,
             original_messages=original_messages,
             tool_messages=tool_messages,
+        )
+
+    async def ainvoke(
+        self,
+        request: ModelRequest,
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> ModelResponse:
+        """Execute a non-streaming request asynchronously via AsyncOpenAI."""
+        if request.endpoint == "responses":
+            return await self._ainvoke_responses(request, tools=tools)
+        return await self._ainvoke_chat_completions(request, tools=tools)
+
+    async def _ainvoke_chat_completions(
+        self,
+        request: ModelRequest,
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> ModelResponse:
+        """Async version of _invoke_chat_completions using AsyncOpenAI client."""
+        call_params = self._chat_completion_params(request, tools=tools, stream=False)
+        try:
+            response = await self.async_client.chat.completions.create(**call_params)
+        except openai.APIError as exc:
+            raise map_provider_exception(exc) from exc
+        return self._chat_model_response(response, request)
+
+    async def _ainvoke_responses(
+        self,
+        request: ModelRequest,
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> ModelResponse:
+        """Async version of _invoke_responses using AsyncOpenAI client."""
+        call_params = self._responses_params(request, stream=False)
+        try:
+            response = await self.async_client.responses.create(**call_params)
+        except openai.APIError as exc:
+            raise map_provider_exception(exc) from exc
+        return self._responses_model_response(response, request)
+
+    async def astream(
+        self,
+        request: ModelRequest,
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        """Execute a streaming request asynchronously using OpenAI's async client."""
+        if request.endpoint == "responses":
+            async for event in self._astream_responses(request, tools=tools):
+                yield event
+        else:
+            async for event in self._astream_chat_completions(request, tools=tools):
+                yield event
+
+    async def _astream_chat_completions(
+        self,
+        request: ModelRequest,
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        """Async streaming version of _stream_chat_completions."""
+        call_params = self._chat_completion_params(request, tools=tools, stream=True)
+        content_parts: List[str] = []
+        request_metadata: Dict[str, Any] = {}
+        usage: Optional[Usage] = None
+        finish_reason: Optional[str] = None
+
+        try:
+            async with self.async_client.chat.completions.stream(
+                **call_params
+            ) as stream:
+                async for chunk in stream:
+                    request_metadata.update(
+                        self._request_usage_response(chunk).metadata
+                    )
+                    usage = self._extract_usage(chunk) or usage
+                    choices = getattr(chunk, "choices", None) or []
+                    if not choices and isinstance(chunk, dict):
+                        choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    choice = choices[0]
+                    delta = self._event_value(choice, "delta", {})
+                    text = self._event_value(delta, "content", None)
+                    if text:
+                        content_parts.append(str(text))
+                        yield ModelEvent(type="delta", delta=str(text))
+                    tool_call_deltas = self._event_value(delta, "tool_calls", None)
+                    if tool_call_deltas:
+                        yield ModelEvent(
+                            type="tool_call_delta",
+                            metadata={
+                                "delta": self._serialize_event_value(tool_call_deltas)
+                            },
+                        )
+                    finish_reason = self._event_value(
+                        choice, "finish_reason", finish_reason
+                    )
+        except openai.APIError as exc:
+            error = map_provider_exception(exc)
+            yield ModelEvent(type="error", metadata={"message": error.message})
+            return
+
+        response = ModelResponse(
+            content="".join(content_parts),
+            provider=self.provider_name,
+            model=call_params["model"],
+            usage=usage,
+            finish_reason=finish_reason,
+            metadata=request_metadata,
+        )
+        if usage:
+            yield ModelEvent(type="usage", usage=usage)
+        yield ModelEvent(type="final", response=response, usage=usage)
+
+    async def _astream_responses(
+        self,
+        request: ModelRequest,
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        """Async streaming version of _stream_responses."""
+        call_params = self._responses_params(request, stream=True)
+        content_parts: List[str] = []
+        final_response: Optional[ModelResponse] = None
+        usage: Optional[Usage] = None
+
+        try:
+            async with self.async_client.responses.stream(**call_params) as stream:
+                async for event in stream:
+                    event_type = str(self._event_value(event, "type", ""))
+                    if event_type in {
+                        "response.output_text.delta",
+                        "output_text.delta",
+                    }:
+                        delta = self._event_value(event, "delta", "")
+                        if delta:
+                            content_parts.append(str(delta))
+                            yield ModelEvent(type="delta", delta=str(delta))
+                    elif event_type.endswith("function_call_arguments.delta"):
+                        yield ModelEvent(
+                            type="tool_call_delta",
+                            metadata={"delta": self._event_value(event, "delta", "")},
+                        )
+                    elif event_type in {
+                        "response.output_item.done",
+                        "output_item.done",
+                    }:
+                        item = self._event_value(event, "item", {})
+                        if self._event_value(item, "type", "") == "function_call":
+                            yield ModelEvent(
+                                type="tool_call", tool_call=self._tool_call(item)
+                            )
+                    elif event_type in {"response.completed", "response.done"}:
+                        raw_response = self._event_value(event, "response", event)
+                        usage = self._extract_usage(raw_response) or usage
+                        final_response = ModelResponse(
+                            content=self._extract_responses_text(raw_response)
+                            or "".join(content_parts),
+                            provider=self.provider_name,
+                            model=call_params["model"],
+                            raw=raw_response,
+                            usage=usage,
+                        )
+                    elif event_type in {
+                        "response.failed",
+                        "response.error",
+                        "error",
+                    }:
+                        error = self._event_value(event, "error", event)
+                        yield ModelEvent(
+                            type="error",
+                            metadata={"message": self._redact(str(error))},
+                        )
+        except openai.APIError as exc:
+            error = map_provider_exception(exc)
+            yield ModelEvent(type="error", metadata={"message": error.message})
+            return
+
+        if final_response is None:
+            final_response = ModelResponse(
+                content="".join(content_parts),
+                provider=self.provider_name,
+                model=call_params["model"],
+                usage=usage,
+            )
+        if final_response.usage:
+            yield ModelEvent(type="usage", usage=final_response.usage)
+        yield ModelEvent(
+            type="final", response=final_response, usage=final_response.usage
         )

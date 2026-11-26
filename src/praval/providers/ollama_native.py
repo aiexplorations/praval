@@ -7,7 +7,9 @@ import threading
 import urllib.error
 import urllib.request
 from collections import OrderedDict
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
+
+import aiohttp
 
 from ..core.exceptions import ProviderError
 from ..models import (
@@ -48,6 +50,29 @@ def _fetch_ollama_native(
         return result if isinstance(result, dict) else {}
     except (json.JSONDecodeError, RecursionError) as exc:
         raise ProviderError("Ollama native API returned invalid JSON") from exc
+
+
+async def _afetch_ollama_native_stream(
+    base_url: str,
+    endpoint: str,
+    *,
+    headers: Dict[str, str],
+    timeout: float,
+    payload: Any,
+) -> AsyncIterator[Dict[str, Any]]:
+    """Fetch streaming response from Ollama's native /api/chat endpoint."""
+    url = f"{base_url.rstrip('/')}{endpoint}"
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            url,
+            headers={"Content-Type": "application/json", **headers},
+            data=json.dumps(payload),
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as response:
+            async for line in response.content:
+                line = line.strip()
+                if line:
+                    yield json.loads(line.decode("utf-8"))
 
 
 def _fetch_ollama_native_stream(
@@ -413,6 +438,141 @@ class OllamaNativeProvider(OpenAIProvider):
         last_chunk: Dict[str, Any] = {}
 
         for chunk in _fetch_ollama_native_stream(
+            self._base_url,
+            "/api/chat",
+            headers={},
+            timeout=timeout,
+            payload=payload,
+        ):
+            last_chunk = chunk
+
+            if "error" in chunk:
+                yield ModelEvent(
+                    type="error",
+                    metadata={"message": str(chunk.get("error"))},
+                )
+                continue
+
+            message = chunk.get("message", {})
+            delta_content = message.get("content", "")
+            if delta_content:
+                content_parts.append(delta_content)
+                yield ModelEvent(type="delta", delta=delta_content)
+
+            if chunk.get("done"):
+                finish_reason = chunk.get("done_reason")
+                stats = chunk.get("stats", {})
+                if stats:
+                    prompt_tokens = stats.get("prompt_eval_count")
+                    completion_tokens = stats.get("eval_count")
+                    if prompt_tokens is not None or completion_tokens is not None:
+                        usage = Usage(
+                            input_tokens=prompt_tokens or 0,
+                            output_tokens=completion_tokens or 0,
+                            total_tokens=(
+                                (prompt_tokens or 0) + (completion_tokens or 0)
+                            ),
+                        )
+
+            raw_tool_calls = message.get("tool_calls", [])
+            if raw_tool_calls:
+                for tc in raw_tool_calls:
+                    tool_calls.append(tc)
+
+        final_tool_calls: List[ToolCall] = []
+        for tc in tool_calls:
+            func = tc.get("function", {})
+            final_tool_calls.append(
+                ToolCall(
+                    id=tc.get("id", ""),
+                    name=func.get("name", ""),
+                    arguments=func.get("arguments", {}),
+                    raw=tc,
+                )
+            )
+
+        final_response = ModelResponse(
+            content="".join(content_parts),
+            provider="ollama-native",
+            model=payload.get("model", "local-model"),
+            tool_calls=final_tool_calls if final_tool_calls else [],
+            raw=last_chunk,
+            usage=usage,
+            finish_reason=finish_reason,
+            metadata={
+                "openai_endpoint": "chat.completions",
+                "assistant_tool_calls": tool_calls,
+                "ollama_native": True,
+            },
+        )
+
+        if usage:
+            yield ModelEvent(type="usage", usage=usage)
+        yield ModelEvent(type="final", response=final_response, usage=usage)
+
+    async def astream(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        """Stream Ollama responses asynchronously as provider-neutral events."""
+        context_tokens = self._get_context_tokens(request)
+        if context_tokens is not None:
+            async for event in self._astream_native_chat(
+                request, tools=tools, context_tokens=context_tokens
+            ):
+                yield event
+        else:
+            async for event in super().astream(request, tools=tools):
+                yield event
+
+    async def _astream_native_chat(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        context_tokens: int = 4096,
+    ) -> AsyncIterator[ModelEvent]:
+        """Stream from Ollama native /api/chat endpoint asynchronously."""
+        timeout = float(getattr(self.config, "timeout", None) or 60)
+
+        messages = [
+            self._format_message_for_ollama_native(message)
+            for message in request.messages
+        ]
+
+        payload: Dict[str, Any] = {
+            "model": request.model or self._model_name(),
+            "messages": messages,
+            "options": {
+                "num_ctx": context_tokens,
+            },
+            "stream": True,
+        }
+
+        if request.temperature is not None:
+            payload["options"]["temperature"] = request.temperature
+
+        max_output = self._get_max_output_tokens(request)
+        if max_output:
+            payload["options"]["num_predict"] = max_output
+
+        if tools:
+            payload["tools"] = self._format_tools_for_ollama_native(tools)
+        elif request.tools:
+            payload["tools"] = self._format_tool_specs_for_ollama_native(request.tools)
+
+        if request.response_schema is not None:
+            payload["format"] = self._format_ollama_response_schema(
+                request.response_schema
+            )
+
+        content_parts: List[str] = []
+        tool_calls: List[Dict[str, Any]] = []
+        usage: Optional[Usage] = None
+        finish_reason: Optional[str] = None
+        last_chunk: Dict[str, Any] = {}
+
+        async for chunk in _afetch_ollama_native_stream(
             self._base_url,
             "/api/chat",
             headers={},
