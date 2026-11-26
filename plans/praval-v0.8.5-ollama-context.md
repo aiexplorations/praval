@@ -1,5 +1,7 @@
 # Native Ollama context control for v0.8.5
 
+> Consolidated into [praval-v0.8.5-plan.md](praval-v0.8.5-plan.md) (WP0). Kept as the detailed adapter specification.
+
 Status: planned, reviewed on 2026-10-08 against `release/v0.8.4` at `dae03df`.
 This document records requirements. The setting and native adapter described
 below are not implemented in v0.8.4. The release remains on hold for owner tests.

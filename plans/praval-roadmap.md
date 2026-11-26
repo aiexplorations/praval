@@ -6,7 +6,9 @@ Each release gets a plan in `plans/` before work starts:
 
 - v0.8.4: `plans/praval-v0.8.4-plan.md`
 - v0.8.4 usage metering spec: `plans/praval-v0.8.4-usage-metering.md`
-- v0.8.5 Ollama context work: [native context plan](praval-v0.8.5-ollama-context.md).
+- v0.8.5 release plan (consolidated): [v0.8.5 plan](praval-v0.8.5-plan.md)
+  - v0.8.5 Ollama context detail spec: [native context plan](praval-v0.8.5-ollama-context.md)
+  - v0.8.5 memory backend contract and Vajra backend detail spec: [Vajra memory plan](praval-v0.8.5-vajra-memory.md)
 
 Inputs: the v0.8.4 metering spec; Praval Code's harness notes on Gemini, retries, errors, streaming and local models; and a review of Praval, PravalClaw and Praval Code at `2cfdd5e` that ran deterministic probes against the runtime. Every defect listed for v0.8.4 below was confirmed by reading the cited code.
 
@@ -61,6 +63,7 @@ v0.8.4 makes a run correct. v0.8.5 makes it observable while it happens, stoppab
 - **Calibration in `praval.eval`.** Brier score and expected calibration error for decision outputs against labelled data.
 - **Budgets.** Token and cost limits per agent, per tracked scope and per run, built on the meter: warn, stop the tool loop cleanly, or lower the reasoning level.
 - **Metering beyond chat.** Embeddings, transcription, speech and image generation.
+- **Memory backend contract and Vajra memory.** A `MemoryBackend` Protocol, a backend registry and a contract test suite run against ChromaDB and Qdrant, with fixes for defects found while reading the memory code (`retrieve_memory_as_data` calls a `get_memory` method that does not exist; `archive_old_episodes` is a placeholder; access counts are never saved; `MemoryManager.shutdown` skips the persistent store). Then `backend="vajra"` through a `praval[vajra]` extra: hybrid BM25 and vector recall with memory-aware ranking on vajra-search. The Vajra backend is gated on vajra-search 0.3.0 being on PyPI with wheels for Python 3.10 to 3.14; if it is not, that part moves to the next release. Details in the [Vajra memory plan](praval-v0.8.5-vajra-memory.md).
 
 ### Fixes
 
