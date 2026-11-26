@@ -1,0 +1,21 @@
+{
+  "passed": 4016,
+  "skipped": 25,
+  "failed": 0,
+  "coverage_percent": 93.78070567217507,
+  "unit_model_cache_offline": true,
+  "source_branch": "release/v0.8.4",
+  "live_evidence": "v084-live-handoff.json",
+  "gates": [
+    "typing-3.13",
+    "typing-3.10",
+    "black",
+    "isort",
+    "flake8",
+    "release-metadata",
+    "api-surface",
+    "sphinx-W",
+    "coverage-floors"
+  ],
+  "commit": "b8f953e8f9711996096381a5d2c3b9ac1a6e91ee"
+}
