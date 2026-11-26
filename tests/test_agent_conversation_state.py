@@ -353,36 +353,34 @@ def test_unknown_allowed_tool_fails_before_history_changes() -> None:
 @pytest.mark.parametrize(
     "entry_point", ["chat", "generate", "agenerate", "stream", "astream"]
 )
-def test_unknown_keyword_warns_once_per_keyword_and_names_entry_point(
-    entry_point: str, caplog: pytest.LogCaptureFixture
+def test_unknown_keyword_raises_type_error_and_names_entry_point(
+    entry_point: str,
 ) -> None:
     agent = _agent()
     kwargs = {"temprature": 0.1, "max_token": 5}
-    caplog.set_level(logging.WARNING, logger="praval.core.agent")
 
-    if entry_point == "chat":
-        agent.chat("hi", **kwargs)
-    elif entry_point == "generate":
-        agent.generate("hi", **kwargs)
-    elif entry_point == "agenerate":
-        asyncio.run(agent.agenerate("hi", **kwargs))
-    elif entry_point == "stream":
-        list(agent.stream("hi", **kwargs))
-    else:
+    with pytest.raises(TypeError) as exc_info:
+        if entry_point == "chat":
+            agent.chat("hi", **kwargs)
+        elif entry_point == "generate":
+            agent.generate("hi", **kwargs)
+        elif entry_point == "agenerate":
+            asyncio.run(agent.agenerate("hi", **kwargs))
+        elif entry_point == "stream":
+            list(agent.stream("hi", **kwargs))
+        else:
 
-        async def consume() -> None:
-            async for _ in agent.astream("hi", **kwargs):
-                pass
+            async def consume() -> None:
+                async for _ in agent.astream("hi", **kwargs):
+                    pass
 
-        asyncio.run(consume())
+            asyncio.run(consume())
 
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    message = str(exc_info.value)
+    assert f"Agent.{entry_point}()" in message
     for name in kwargs:
-        matching = [w for w in warnings if f"'{name}'" in w]
-        assert len(matching) == 1, warnings
-        assert f"Agent.{entry_point}()" in matching[0]
-    # The call still ran and answered.
-    assert agent.conversation_history[-1]["content"] == "answer:hi"
+        assert f"'{name}'" in message
+    assert agent.provider.requests == []
 
 
 def test_known_options_do_not_warn_and_reach_the_runtime(
@@ -405,15 +403,13 @@ def test_known_options_do_not_warn_and_reach_the_runtime(
     assert request.timeout == 4.0
 
 
-def test_stream_keyword_is_unknown_where_the_runtime_does_not_take_it(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_stream_keyword_is_unknown_where_the_runtime_does_not_take_it() -> None:
     agent = _agent()
-    caplog.set_level(logging.WARNING, logger="praval.core.agent")
-    asyncio.run(agent.agenerate("hi", stream=True))
-    assert "Agent.agenerate() ignored unknown keyword argument 'stream'" in (
-        caplog.text
-    )
+    with pytest.raises(
+        TypeError,
+        match=r"Agent\.agenerate\(\) got an unexpected keyword argument 'stream'",
+    ):
+        asyncio.run(agent.agenerate("hi", stream=True))
 
 
 def test_cancelled_call_token_discards_the_answer() -> None:

@@ -380,14 +380,17 @@ class Agent:
         """
         extra_names = _ENTRY_POINT_OPTION_NAMES.get(entry_point, ())
         known = {*_RUNTIME_OPTION_NAMES, *_CALL_CONTROL_NAMES, *extra_names}
-        for name in kwargs:
-            if name not in known:
-                logger.warning(
-                    "Agent.%s() ignored unknown keyword argument '%s'; "
-                    "it will be an error in a future release",
-                    entry_point,
-                    name,
+        unknown_kwargs = [name for name in kwargs if name not in known]
+        if unknown_kwargs:
+            if len(unknown_kwargs) == 1:
+                raise TypeError(
+                    f"Agent.{entry_point}() got an unexpected keyword argument "
+                    f"'{unknown_kwargs[0]}'"
                 )
+            formatted = ", ".join(f"'{name}'" for name in unknown_kwargs)
+            raise TypeError(
+                f"Agent.{entry_point}() got unexpected keyword arguments: {formatted}"
+            )
 
         allowed_tool_names = kwargs.get("allowed_tool_names")
         if allowed_tool_names is None:

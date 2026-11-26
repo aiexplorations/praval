@@ -68,7 +68,7 @@ class _DummyOpenAIClient:
         def __init__(self):
             self.completions = self._Completions()
 
-    def __init__(self, api_key=None):
+    def __init__(self, api_key=None, **kwargs):
         self.chat = self._Chat()
 
 

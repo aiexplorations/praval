@@ -297,6 +297,7 @@ def register_default_providers(registry: ProviderRegistry) -> None:
     )
     local_capabilities = ProviderCapabilities(
         chat_completions=True,
+        tools=True,
         streaming=True,
         native_streaming=True,
         local=True,

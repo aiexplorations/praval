@@ -341,7 +341,7 @@ extras, services, timeouts, and expected artifacts for release certification.
 
 | Need | Resource |
 |---|---|
-| Published reference | [pravalagents.com/docs/latest](https://pravalagents.com/docs/latest/) |
+| Published reference | [pravalagents.com/docs/latest](https://www.pravalagents.com/docs/latest/) |
 | Installation and first use | [Getting started](https://github.com/aiexplorations/praval/blob/main/docs/sphinx/guide/getting-started.md) |
 | Architecture | [Core concepts](https://github.com/aiexplorations/praval/blob/main/docs/sphinx/guide/core-concepts.md) |
 | Runtime migration | [ModelRuntime migration](https://github.com/aiexplorations/praval/blob/main/docs/sphinx/guide/runtime-migration.md) |
