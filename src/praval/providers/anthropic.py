@@ -7,14 +7,7 @@ Messages API with support for conversation history and system messages.
 
 import os
 import re
-from typing import (
-    Any,
-    AsyncIterator,
-    Dict,
-    Iterator,
-    List,
-    Optional,
-)
+from typing import Any, Dict, Iterator, List, Optional
 
 import anthropic
 
@@ -94,7 +87,6 @@ class AnthropicProvider:
                 client_kwargs["timeout"] = config.timeout
             client_kwargs["max_retries"] = sdk_max_retries(config)
             self.client = anthropic.Anthropic(**client_kwargs)
-            self.async_client = anthropic.AsyncAnthropic(**client_kwargs)
         except Exception as e:
             raise ProviderError(
                 f"Failed to initialize Anthropic client: {self._redact(str(e))}"
@@ -271,109 +263,6 @@ class AnthropicProvider:
             message = self._redact(str(e))
             yield ModelEvent(type="error", metadata={"message": message})
             raise self._mapped_error(e, f"Anthropic streaming error: {message}") from e
-
-    async def ainvoke(
-        self,
-        request: ModelRequest,
-        tools: Optional[List[Dict[str, Any]]] = None,
-    ) -> ModelResponse:
-        """Invoke Anthropic asynchronously using AsyncAnthropic client."""
-        return await self._ainvoke_messages(request, tools=tools)
-
-    async def _ainvoke_messages(
-        self,
-        request: ModelRequest,
-        tools: Optional[List[Dict[str, Any]]] = None,
-    ) -> ModelResponse:
-        call_params = self._messages_params(request, tools=tools)
-        response = await self.async_client.messages.create(**call_params)
-        return self._messages_model_response(response, call_params)
-
-    async def astream(
-        self,
-        request: ModelRequest,
-        tools: Optional[List[Dict[str, Any]]] = None,
-    ) -> AsyncIterator[ModelEvent]:
-        """Stream Anthropic messages asynchronously using AsyncAnthropic client."""
-        call_params = self._messages_params(request, tools=tools)
-        try:
-            stream_factory = getattr(self.async_client.messages, "stream", None)
-            if callable(stream_factory):
-                async for event in self._astream_messages_context(
-                    stream_factory, call_params
-                ):
-                    yield event
-                return
-            call_params["stream"] = True
-            async for event in self._astream_messages_create(call_params):
-                yield event
-        except Exception as e:
-            message = self._redact(str(e))
-            yield ModelEvent(type="error", metadata={"message": message})
-            raise self._mapped_error(
-                e, f"Anthropic async streaming error: {message}"
-            ) from e
-
-    async def _astream_messages_context(
-        self,
-        stream_factory: Any,
-        call_params: Dict[str, Any],
-    ) -> AsyncIterator[ModelEvent]:
-        content_parts: List[str] = []
-        final_message: Any = None
-        async with stream_factory(**call_params) as stream:
-            async for text in stream.text_stream:
-                if text:
-                    content_parts.append(str(text))
-                    yield ModelEvent(type="delta", delta=str(text))
-            get_final = getattr(stream, "get_final_message", None)
-            if callable(get_final):
-                final_message = await get_final()
-        usage = (
-            self._extract_usage(final_message) if final_message is not None else None
-        )
-        response = ModelResponse(
-            content=self._extract_text(final_message) or "".join(content_parts),
-            provider=self.provider_name,
-            model=call_params["model"],
-            raw=final_message,
-            usage=usage,
-        )
-        if usage:
-            yield ModelEvent(type="usage", usage=usage)
-        yield ModelEvent(type="final", response=response, usage=usage)
-
-    async def _astream_messages_create(
-        self,
-        call_params: Dict[str, Any],
-    ) -> AsyncIterator[ModelEvent]:
-        content_parts: List[str] = []
-        usage: Optional[Usage] = None
-        stream = await self.async_client.messages.create(**call_params)
-        async for event in stream:
-            event_type = str(self._event_value(event, "type", ""))
-            if event_type in {"content_block_delta", "text_delta"}:
-                delta = self._event_value(event, "delta", event)
-                text = self._event_value(delta, "text", "")
-                if text:
-                    content_parts.append(str(text))
-                    yield ModelEvent(type="delta", delta=str(text))
-            elif event_type == "message_delta":
-                usage = self._extract_usage(event) or usage
-            elif event_type == "error":
-                yield ModelEvent(
-                    type="error",
-                    metadata={"message": self._redact(str(event))},
-                )
-        response = ModelResponse(
-            content="".join(content_parts),
-            provider=self.provider_name,
-            model=call_params["model"],
-            usage=usage,
-        )
-        if usage:
-            yield ModelEvent(type="usage", usage=usage)
-        yield ModelEvent(type="final", response=response, usage=usage)
 
     def _redact(self, message: str) -> str:
         """Redact known provider keys and the key from ``config.api_key_env``."""
