@@ -6,9 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-from praval.models import ModelMessage, ModelRequest, ModelResponse, Usage
-from praval.providers.ollama_native import OllamaNativeProvider, _fetch_ollama_native
+
 from praval.core.exceptions import ProviderError
+from praval.models import ModelMessage, ModelRequest
+from praval.providers.ollama_native import OllamaNativeProvider, _fetch_ollama_native
 
 
 class TestOllamaNativeContextTokens:
@@ -16,7 +17,9 @@ class TestOllamaNativeContextTokens:
 
     def test_get_context_tokens_from_request(self):
         """Extract context_tokens from request provider_options."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         request = ModelRequest(
             provider="ollama-native",
             model="qwen3.5:9b",
@@ -28,7 +31,9 @@ class TestOllamaNativeContextTokens:
 
     def test_get_context_tokens_none_when_not_set(self):
         """Return None when context_tokens is not in request."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         request = ModelRequest(
             provider="ollama-native",
             model="qwen3.5:9b",
@@ -39,7 +44,9 @@ class TestOllamaNativeContextTokens:
 
     def test_get_context_tokens_none_when_empty_options(self):
         """Return None when provider_options is empty."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         request = ModelRequest(
             provider="ollama-native",
             model="qwen3.5:9b",
@@ -51,67 +58,89 @@ class TestOllamaNativeContextTokens:
 
     def test_get_context_tokens_rejects_zero(self):
         """Raise error when context_tokens is zero."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         request = ModelRequest(
             provider="ollama-native",
             model="qwen3.5:9b",
             messages=[ModelMessage(role="user", content="hello")],
             provider_options={"context_tokens": 0},
         )
-        with pytest.raises(ProviderError, match="context_tokens must be a positive integer"):
+        with pytest.raises(
+            ProviderError, match="context_tokens must be a positive integer"
+        ):
             provider._get_context_tokens(request)
 
     def test_get_context_tokens_rejects_negative(self):
         """Raise error when context_tokens is negative."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         request = ModelRequest(
             provider="ollama-native",
             model="qwen3.5:9b",
             messages=[ModelMessage(role="user", content="hello")],
             provider_options={"context_tokens": -1024},
         )
-        with pytest.raises(ProviderError, match="context_tokens must be a positive integer"):
+        with pytest.raises(
+            ProviderError, match="context_tokens must be a positive integer"
+        ):
             provider._get_context_tokens(request)
 
     def test_get_context_tokens_rejects_string(self):
         """Raise error when context_tokens is a string."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         request = ModelRequest(
             provider="ollama-native",
             model="qwen3.5:9b",
             messages=[ModelMessage(role="user", content="hello")],
             provider_options={"context_tokens": "32768"},
         )
-        with pytest.raises(ProviderError, match="context_tokens must be a positive integer"):
+        with pytest.raises(
+            ProviderError, match="context_tokens must be a positive integer"
+        ):
             provider._get_context_tokens(request)
 
     def test_get_context_tokens_rejects_float(self):
         """Raise error when context_tokens is a float."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         request = ModelRequest(
             provider="ollama-native",
             model="qwen3.5:9b",
             messages=[ModelMessage(role="user", content="hello")],
             provider_options={"context_tokens": 32768.0},
         )
-        with pytest.raises(ProviderError, match="context_tokens must be a positive integer"):
+        with pytest.raises(
+            ProviderError, match="context_tokens must be a positive integer"
+        ):
             provider._get_context_tokens(request)
 
     def test_get_context_tokens_rejects_bool(self):
         """Raise error when context_tokens is a boolean."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         request = ModelRequest(
             provider="ollama-native",
             model="qwen3.5:9b",
             messages=[ModelMessage(role="user", content="hello")],
             provider_options={"context_tokens": True},
         )
-        with pytest.raises(ProviderError, match="context_tokens must be a positive integer"):
+        with pytest.raises(
+            ProviderError, match="context_tokens must be a positive integer"
+        ):
             provider._get_context_tokens(request)
 
     def test_get_max_output_tokens_from_request(self):
         """Extract max_output_tokens from request."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         request = ModelRequest(
             provider="ollama-native",
             model="qwen3.5:9b",
@@ -155,7 +184,9 @@ class TestOllamaNativeContextTokens:
 
     def test_use_responses_api_explicit_false(self):
         """Return False for chat.completions endpoint."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         request = ModelRequest(
             provider="ollama-native",
             model="qwen3.5:9b",
@@ -167,7 +198,9 @@ class TestOllamaNativeContextTokens:
 
     def test_use_responses_api_explicit_true(self):
         """Return True for responses endpoint."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         request = ModelRequest(
             provider="ollama-native",
             model="qwen3.5:9b",
@@ -179,7 +212,9 @@ class TestOllamaNativeContextTokens:
 
     def test_use_responses_api_default(self):
         """Return False for default endpoint."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         request = ModelRequest(
             provider="ollama-native",
             model="qwen3.5:9b",
@@ -255,7 +290,7 @@ class TestOllamaNativeInvocation:
                 },
             },
         ]
-        response = provider._invoke_native_chat(request, tools=tools, context_tokens=32768)
+        provider._invoke_native_chat(request, tools=tools, context_tokens=32768)
         mock_fetch.assert_called_once()
         call_args = mock_fetch.call_args
         payload = call_args.kwargs.get("payload")
@@ -287,7 +322,7 @@ class TestOllamaNativeInvocation:
             provider_options={"context_tokens": 32768},
             max_output_tokens=1024,
         )
-        response = provider._invoke_native_chat(request, context_tokens=32768)
+        provider._invoke_native_chat(request, context_tokens=32768)
         mock_fetch.assert_called_once()
         call_args = mock_fetch.call_args
         payload = call_args.kwargs.get("payload")
@@ -300,7 +335,9 @@ class TestOllamaNativeResponseParsing:
 
     def test_ollama_native_response_with_content(self):
         """Parse response with content."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         response_dict = {
             "model": "qwen3.5:9b",
             "message": {"role": "assistant", "content": "hello world"},
@@ -316,7 +353,9 @@ class TestOllamaNativeResponseParsing:
 
     def test_ollama_native_response_with_tool_calls(self):
         """Parse response with tool calls."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         response_dict = {
             "model": "qwen3.5:9b",
             "message": {
@@ -345,7 +384,9 @@ class TestOllamaNativeResponseParsing:
 
     def test_ollama_native_response_with_usage(self):
         """Parse response with usage stats."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         response_dict = {
             "model": "qwen3.5:9b",
             "message": {"role": "assistant", "content": "response"},
@@ -364,7 +405,9 @@ class TestOllamaNativeResponseParsing:
 
     def test_ollama_native_response_no_usage(self):
         """Handle response without usage stats."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         response_dict = {
             "model": "qwen3.5:9b",
             "message": {"role": "assistant", "content": "response"},
@@ -376,7 +419,9 @@ class TestOllamaNativeResponseParsing:
 
     def test_ollama_native_response_metadata(self):
         """Response includes proper metadata."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         response_dict = {
             "model": "qwen3.5:9b",
             "message": {"role": "assistant", "content": "response"},
@@ -395,8 +440,16 @@ class TestOllamaNativeStream:
     def test_stream_native_chat_sends_num_ctx(self, mock_stream):
         """Stream native chat sends num_ctx in options."""
         chunks = [
-            {"model": "qwen3.5:9b", "message": {"role": "assistant", "content": "hello"}, "done": False},
-            {"model": "qwen3.5:9b", "message": {"role": "assistant", "content": " world"}, "done": True},
+            {
+                "model": "qwen3.5:9b",
+                "message": {"role": "assistant", "content": "hello"},
+                "done": False,
+            },
+            {
+                "model": "qwen3.5:9b",
+                "message": {"role": "assistant", "content": " world"},
+                "done": True,
+            },
         ]
         mock_stream.return_value = iter(chunks)
         config = SimpleNamespace(
@@ -411,7 +464,7 @@ class TestOllamaNativeStream:
             messages=[ModelMessage(role="user", content="hello")],
             provider_options={"context_tokens": 32768},
         )
-        events = list(provider._stream_native_chat(request, context_tokens=32768))
+        list(provider._stream_native_chat(request, context_tokens=32768))
         mock_stream.assert_called_once()
         call_args = mock_stream.call_args
         payload = call_args.kwargs.get("payload")
@@ -423,8 +476,17 @@ class TestOllamaNativeStream:
     def test_stream_native_chat_events(self, mock_stream):
         """Stream produces correct events."""
         chunks = [
-            {"model": "qwen3.5:9b", "message": {"role": "assistant", "content": "hello"}, "done": False},
-            {"model": "qwen3.5:9b", "message": {"role": "assistant", "content": ""}, "done": True, "stats": {"prompt_eval_count": 10, "eval_count": 5}},
+            {
+                "model": "qwen3.5:9b",
+                "message": {"role": "assistant", "content": "hello"},
+                "done": False,
+            },
+            {
+                "model": "qwen3.5:9b",
+                "message": {"role": "assistant", "content": ""},
+                "done": True,
+                "stats": {"prompt_eval_count": 10, "eval_count": 5},
+            },
         ]
         mock_stream.return_value = iter(chunks)
         config = SimpleNamespace(
@@ -450,7 +512,9 @@ class TestOllamaNativeFormatMessages:
 
     def test_format_message_text_content(self):
         """Format text content message."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         message = ModelMessage(role="user", content="hello")
         result = provider._format_message_for_ollama_native(message)
         assert result["role"] == "user"
@@ -458,7 +522,9 @@ class TestOllamaNativeFormatMessages:
 
     def test_format_message_tool_call_id(self):
         """Format message with tool_call_id."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         message = ModelMessage(role="tool", content="", tool_call_id="tool-123")
         result = provider._format_message_for_ollama_native(message)
         assert result["role"] == "tool"
@@ -470,7 +536,9 @@ class TestOllamaNativeFormatTools:
 
     def test_format_tools_for_ollama_native(self):
         """Format tools list correctly."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         tools = [
             {
                 "type": "function",
@@ -490,7 +558,9 @@ class TestOllamaNativeFormatTools:
 
     def test_format_tools_skips_invalid(self):
         """Skip tools without function or description."""
-        provider = OllamaNativeProvider(SimpleNamespace(base_url="http://localhost:11434"))
+        provider = OllamaNativeProvider(
+            SimpleNamespace(base_url="http://localhost:11434")
+        )
         tools = [
             {"type": "function"},  # Missing function
             {"description": "no_func"},  # Missing function
@@ -514,18 +584,31 @@ class TestFetchOllamaNative:
         mock_response = Mock()
         mock_response.read.return_value = b'{"result": "ok"}'
         mock_urlopen.return_value.__enter__.return_value = mock_response
-        result = _fetch_ollama_native("http://localhost:11434", "/api/chat", headers={}, timeout=60, payload={"test": "data"})
+        result = _fetch_ollama_native(
+            "http://localhost:11434",
+            "/api/chat",
+            headers={},
+            timeout=60,
+            payload={"test": "data"},
+        )
         assert result == {"result": "ok"}
 
     @patch("urllib.request.urlopen")
     def test_fetch_ollama_native_http_error(self, mock_urlopen):
         """HTTP error raises ProviderError."""
         import urllib.error
+
         mock_urlopen.side_effect = urllib.error.HTTPError(
             "http://localhost:11434/api/chat", 404, "Not Found", {}, None
         )
         with pytest.raises(ProviderError, match="Ollama native API HTTP 404"):
-            _fetch_ollama_native("http://localhost:11434", "/api/chat", headers={}, timeout=60, payload={})
+            _fetch_ollama_native(
+                "http://localhost:11434",
+                "/api/chat",
+                headers={},
+                timeout=60,
+                payload={},
+            )
 
     @patch("urllib.request.urlopen")
     def test_fetch_ollama_native_invalid_json(self, mock_urlopen):
@@ -533,8 +616,16 @@ class TestFetchOllamaNative:
         mock_response = Mock()
         mock_response.read.return_value = b"not json"
         mock_urlopen.return_value.__enter__.return_value = mock_response
-        with pytest.raises(ProviderError, match="Ollama native API returned invalid JSON"):
-            _fetch_ollama_native("http://localhost:11434", "/api/chat", headers={}, timeout=60, payload={})
+        with pytest.raises(
+            ProviderError, match="Ollama native API returned invalid JSON"
+        ):
+            _fetch_ollama_native(
+                "http://localhost:11434",
+                "/api/chat",
+                headers={},
+                timeout=60,
+                payload={},
+            )
 
     @patch("urllib.request.urlopen")
     def test_fetch_ollama_native_non_dict_json(self, mock_urlopen):
@@ -542,5 +633,7 @@ class TestFetchOllamaNative:
         mock_response = Mock()
         mock_response.read.return_value = b'["array", "not", "dict"]'
         mock_urlopen.return_value.__enter__.return_value = mock_response
-        result = _fetch_ollama_native("http://localhost:11434", "/api/chat", headers={}, timeout=60, payload={})
+        result = _fetch_ollama_native(
+            "http://localhost:11434", "/api/chat", headers={}, timeout=60, payload={}
+        )
         assert result == {}
