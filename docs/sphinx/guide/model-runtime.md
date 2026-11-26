@@ -79,10 +79,9 @@ the same keyword options and apply them the same way:
 
 `chat()` and `generate()` also accept `stream`.
 
-An unknown keyword argument is ignored and logged as a warning that names the
-keyword and the method, for example
-`Agent.generate() ignored unknown keyword argument 'temprature'`. In v0.8.5
-unknown keyword arguments become errors.
+An unknown keyword argument raises `TypeError` naming the method and the
+unexpected keyword argument(s), for example
+`Agent.generate() got an unexpected keyword argument 'temprature'`.
 
 Unsafe provider options such as API keys, raw authorization headers, and custom
 default headers are rejected before provider execution. Keys are matched

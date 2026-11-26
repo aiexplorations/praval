@@ -56,7 +56,9 @@ documentation = "guide/core-concepts"
 exports = [
   "register_agent",
   "get_registry",
+  "configure_reef",
   "get_reef",
+  "set_reef",
   "Spore",
   "SporeType",
   "ReefLifecycleError",

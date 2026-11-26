@@ -38,7 +38,14 @@ from .core.exceptions import (
     ProviderUnavailableError,
     ToolRoundLimitError,
 )
-from .core.reef import ReefLifecycleError, Spore, SporeType, get_reef
+from .core.reef import (
+    ReefLifecycleError,
+    Spore,
+    SporeType,
+    configure_reef,
+    get_reef,
+    set_reef,
+)
 from .core.registry import get_registry, register_agent
 
 # Enhanced agent decorator with memory support (v0.7.0+)
@@ -210,7 +217,9 @@ __all__ = [
     "Agent",
     "register_agent",
     "get_registry",
+    "configure_reef",
     "get_reef",
+    "set_reef",
     "Spore",
     "SporeType",
     "ReefLifecycleError",

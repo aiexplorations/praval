@@ -31,6 +31,7 @@ class OpenAICompatibleProvider(OpenAIProvider):
     provider_name = "openai-compatible"
     capabilities = ProviderCapabilities(
         chat_completions=True,
+        tools=True,
         streaming=True,
         native_streaming=True,
         local=True,

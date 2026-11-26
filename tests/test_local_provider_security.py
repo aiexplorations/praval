@@ -123,7 +123,7 @@ def test_openai_compatible_default_capabilities_are_conservative(mock_openai):
 
     assert provider.capabilities.local is True
     assert provider.capabilities.streaming is True
-    assert provider.capabilities.tools is False
+    assert provider.capabilities.tools is True
     assert provider.capabilities.structured_outputs is False
     assert provider.capabilities.reasoning is False
     mock_openai.assert_called_once()

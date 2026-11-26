@@ -493,9 +493,15 @@ def agent(
 
             # Auto-broadcast return values if enabled and result exists
             if auto_broadcast and result and isinstance(result, dict):
+                target_channel = (
+                    channel
+                    if channel is not None
+                    else getattr(_agent_context, "startup_channel", None)
+                    or agent_channel
+                )
                 underlying_agent.broadcast_knowledge(
                     {**result, "_from": agent_name, "_timestamp": time.time()},
-                    channel=agent_channel,
+                    channel=target_channel,
                 )
 
         def agent_handler(spore: Any) -> Any:

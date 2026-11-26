@@ -613,9 +613,7 @@ def test_answer_whose_user_turn_was_trimmed_away_is_dropped() -> None:
     ]
 
 
-def test_unknown_keyword_warns_once_per_call_under_concurrency(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_unknown_keyword_raises_type_error_per_call_under_concurrency() -> None:
     agent = _make_agent(_EchoProvider())
     workers = 12
     barrier = threading.Barrier(workers)
@@ -624,12 +622,11 @@ def test_unknown_keyword_warns_once_per_call_under_concurrency(
         barrier.wait(WAIT)
         return agent.chat(f"q{index}", bogus_option=index)
 
-    with caplog.at_level(logging.WARNING, logger="praval.core.agent"):
-        results = _run_threads([lambda i=i: call(i) for i in range(workers)])
+    results = _run_threads([lambda i=i: call(i) for i in range(workers)])
 
-    assert all(isinstance(result, str) for result in results)
-    warned = [r for r in caplog.records if "bogus_option" in r.getMessage()]
-    assert len(warned) == workers
+    assert len(results) == workers
+    assert all(isinstance(result, TypeError) for result in results)
+    assert all("bogus_option" in str(result) for result in results)
 
 
 def test_reader_never_sees_a_partial_state_file(tmp_path: Any) -> None:

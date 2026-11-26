@@ -104,6 +104,11 @@ The built-in Reef supports:
 - completion tracking and shutdown;
 - an optional RabbitMQ backend for distributed delivery.
 
+To size the shared thread pool before agents connect, call
+`configure_reef(default_max_workers=..., use_shared_pool=True)` or install a
+custom `Reef` instance with `set_reef(reef)`. Both shut down any previously
+installed global Reef cleanly.
+
 Redis, PostgreSQL, S3-compatible stores, and Qdrant belong to the storage
 system. Redis is not a Reef transport. AMQP, MQTT, and STOMP adapters are part
 of the optional secure transport subsystem and should not be described as

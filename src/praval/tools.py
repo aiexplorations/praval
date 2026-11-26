@@ -6,12 +6,14 @@ registered and used by agents. Tools are automatically registered in the
 global tool registry and can be associated with specific agents.
 """
 
+import functools
 import glob
 import hashlib
 import importlib
 import importlib.util
+import inspect
 import logging
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from .core.exceptions import ToolError
 from .core.tool_registry import Tool, ToolMetadata, get_tool_registry
@@ -90,13 +92,24 @@ def tool(
     """
 
     def decorator(func: Callable) -> Callable:
+        # Bound methods do not allow setting arbitrary attributes directly;
+        # wrap them in a plain function preserving name, docstring, and signature.
+        target: Callable = func
+        if inspect.ismethod(func):
+
+            @functools.wraps(func)
+            def _bound_wrapper(*args: Any, **kwargs: Any) -> Any:
+                return func(*args, **kwargs)
+
+            target = _bound_wrapper
+
         # Auto-generate tool name from function name if not provided
-        actual_tool_name = tool_name or func.__name__
+        actual_tool_name = tool_name or target.__name__
 
         # Auto-generate description from docstring if not provided
         actual_description = description
-        if not actual_description and func.__doc__:
-            actual_description = func.__doc__.strip()
+        if not actual_description and target.__doc__:
+            actual_description = target.__doc__.strip()
 
         # Prepare tags list
         actual_tags = tags or []
@@ -121,7 +134,7 @@ def tool(
 
         # Create tool instance
         try:
-            tool_instance = Tool(func, metadata)
+            tool_instance = Tool(target, metadata)
         except Exception as e:
             raise ToolError(
                 f"Failed to create tool '{actual_tool_name}': {str(e)}"
@@ -137,16 +150,17 @@ def tool(
             ) from e
 
         # Add tool metadata to the function for introspection
-        func._praval_tool = tool_instance
-        func._praval_tool_name = actual_tool_name
-        func._praval_tool_metadata = metadata
+        typed_target: Any = target
+        typed_target._praval_tool = tool_instance
+        typed_target._praval_tool_name = actual_tool_name
+        typed_target._praval_tool_metadata = metadata
 
         # Add utility methods to the function
-        func.get_metadata = lambda: metadata
-        func.get_tool_info = lambda: tool_instance.to_dict()
-        func.execute_as_tool = tool_instance.execute
+        typed_target.get_metadata = lambda: metadata
+        typed_target.get_tool_info = lambda: tool_instance.to_dict()
+        typed_target.execute_as_tool = tool_instance.execute
 
-        return func
+        return target
 
     return decorator
 

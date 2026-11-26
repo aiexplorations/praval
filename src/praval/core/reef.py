@@ -13,6 +13,7 @@ Components:
 """
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
@@ -1042,19 +1043,46 @@ class ReefChannel:
                 future.set_exception(exc)
             return future
 
+        handler_context = contextvars.copy_context()
+
         def safe_handler_wrapper():
             try:
                 # Check if handler is async
                 if inspect.iscoroutinefunction(handler):
-                    # Run async handler on a shared loop
+                    # Run async handler on a shared loop with propagated contextvars
                     self._ensure_async_handler_loop()
-                    if not self._async_loop or not self._async_loop.is_running():
+                    loop = self._async_loop
+                    if not loop or not loop.is_running():
                         raise RuntimeError("Async handler loop not available")
-                    future = asyncio.run_coroutine_threadsafe(
-                        _invoke_async_handler(handler, spore, self.name),
-                        self._async_loop,
-                    )
-                    result = future.result()
+                    async_context = contextvars.copy_context()
+                    done_future: Future[Any] = Future()
+
+                    def _schedule_in_context() -> None:
+                        try:
+                            task = async_context.run(
+                                loop.create_task,
+                                _invoke_async_handler(handler, spore, self.name),
+                            )
+
+                            def _finish(completed: Any) -> None:
+                                if done_future.done():
+                                    return
+                                if completed.cancelled():
+                                    done_future.cancel()
+                                    return
+                                exc = completed.exception()
+                                if exc is not None:
+                                    done_future.set_exception(exc)
+                                else:
+                                    done_future.set_result(completed.result())
+
+                            task.add_done_callback(_finish)
+                        except BaseException as exc:
+                            if not done_future.done():
+                                done_future.set_exception(exc)
+
+                    loop.call_soon_threadsafe(_schedule_in_context)
+                    result = done_future.result()
                     self.stats["spores_delivered"] += 1
                     return result
                 else:
@@ -1068,7 +1096,7 @@ class ReefChannel:
                 logger.warning(f"Agent handler error in channel {self.name}: {e}")
                 return None
 
-        future = self.executor.submit(safe_handler_wrapper)
+        future = self.executor.submit(handler_context.run, safe_handler_wrapper)
 
         # Track the future for wait_for_completion()
         with self._futures_lock:
@@ -2615,6 +2643,56 @@ def get_reef() -> Reef:
                 _global_reef = Reef()
     assert _global_reef is not None
     return _global_reef
+
+
+def set_reef(reef: Reef) -> Reef:
+    """Replace the global Reef instance with ``reef`` and shut down any previous one.
+
+    Args:
+        reef: The configured ``Reef`` instance to install globally.
+
+    Returns:
+        The installed ``Reef`` instance.
+    """
+    global _global_reef
+    if not isinstance(reef, ReefCore):
+        raise TypeError("set_reef() expects a Reef instance")
+    with _global_reef_lock:
+        old_reef = _global_reef
+        _global_reef = reef
+    if old_reef is not None and old_reef is not reef:
+        old_reef._cancel_response_waiters("Reef replaced while waiting for a response")
+        old_reef.shutdown(wait=False)
+    return reef
+
+
+def configure_reef(
+    *,
+    default_max_workers: int = 4,
+    use_shared_pool: bool = True,
+    **kwargs: Any,
+) -> Reef:
+    """Create and install a new global Reef with the requested pool settings.
+
+    Call before creating agents that subscribe to the global Reef. Any
+    previously installed global Reef is shut down cleanly.
+
+    Args:
+        default_max_workers: Size of the Reef worker thread pool (must be >= 1).
+        use_shared_pool: Whether channels share a single thread pool.
+        **kwargs: Additional keyword arguments forwarded to ``Reef(...)``.
+
+    Returns:
+        The newly installed global ``Reef``.
+    """
+    if isinstance(default_max_workers, bool) or default_max_workers < 1:
+        raise ValueError("default_max_workers must be a positive integer")
+    new_reef = Reef(
+        default_max_workers=default_max_workers,
+        use_shared_pool=use_shared_pool,
+        **kwargs,
+    )
+    return set_reef(new_reef)
 
 
 def reset_reef() -> None:
