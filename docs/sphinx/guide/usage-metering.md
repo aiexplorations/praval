@@ -1,8 +1,10 @@
 # Usage metering
 
 Every `Agent` exposes `agent.usage`, a thread-safe `UsageMeter`. It records each
-actual chat-model request, including retries, tool continuations, streams and
-approval resumes. It excludes embeddings, transcription, speech and image generation.
+actual chat-model request (including retries, tool continuations, streams and
+approval resumes) as well as non-chat modality requests (embeddings,
+transcription, speech, and image generation) with explicit `operation` and
+`modality` fields.
 
 OpenRouter's `usage.cost` is separate from estimates. Each `ModelCall` may have
 `reported_cost_usd`; meter totals include `reported_cost_usd` and
@@ -77,6 +79,32 @@ Provider field references: [OpenAI](https://developers.openai.com/api/reference/
 [Anthropic](https://platform.claude.com/docs/en/build-with-claude/prompt-caching),
 [Gemini](https://ai.google.dev/api/generate-content),
 [Cohere](https://docs.cohere.com/v1/reference/chat).
+
+## Budgets
+
+`BudgetConfig` enforces token limits (`max_input_tokens`, `max_output_tokens`,
+`max_total_tokens`) and/or USD cost limits (`max_cost_usd`, evaluated against
+caller-supplied `PriceTable` or provider-reported cost) at three scopes:
+
+- **Per agent:** `Agent(..., budget=BudgetConfig(...))`
+- **Per tracked scope:** `with meter.track(budget=BudgetConfig(...)):` (propagates across Reef worker threads)
+- **Per run:** `agent.generate(..., budget=BudgetConfig(...))` (also `agenerate`, `stream`, `astream`)
+
+Three policies are supported when a threshold is reached before the next provider call:
+
+- `stop`: raises `BudgetExceededError` cleanly before sending another request.
+- `warn`: logs a warning, appends an entry to `response.metadata["budget_events"]`, and continues.
+- `downgrade_reasoning`: steps down portable reasoning effort (`xhigh` -> `high` -> `medium` -> `low` -> `none`), records the downgrade in `response.metadata["budget_events"]`, and continues.
+
+## Non-chat metering
+
+`ModelCall` carries explicit `operation` (`invoke`, `stream`, `continue`, `resume`,
+`embed`, `transcribe`, `speak`, `image`), `modality` (`chat`, `embedding`,
+`transcription`, `speech`, `image`), and optional modality-specific `units`
+(such as `input_count`, `characters`, `duration_seconds`, or `image_count`).
+`EmbeddingRuntime` exposes `embedding_runtime.usage`, and `Agent.transcribe()` /
+`Agent.speak()` record into `agent.usage` and any enclosing `meter.track()`.
+Use `meter.totals_by_modality()` to reconcile chat and non-chat totals separately.
 
 ## API
 

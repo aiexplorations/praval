@@ -353,7 +353,16 @@ documentation = "guide/storage"
 name = "praval.tools"
 documentation = "guide/tool-system"
 
+[[surfaces]]
+name = "metering"
+stability = "stable"
+documentation = "guide/usage-metering"
+exports = [
+  "BudgetConfig",
+  "BudgetExceededError",
+]
+
 [[submodules]]
 name = "praval.metering"
 documentation = "guide/usage-metering"
-exports = ["ModelCall", "UsageMeter", "UsageTotals", "Price", "PriceTable", "CostEstimate", "correlation"]
+exports = ["ModelCall", "UsageMeter", "UsageTotals", "Price", "PriceTable", "CostEstimate", "BudgetConfig", "BudgetViolation", "BudgetExceededError", "correlation"]

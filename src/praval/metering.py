@@ -14,12 +14,16 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Callable, Dict, Iterator, Literal, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, Literal, Mapping, Optional, Tuple
 
+from .core.exceptions import BudgetExceededError
 from .models import Usage
 
 logger = logging.getLogger(__name__)
 _tracked: ContextVar[Tuple["UsageMeter", ...]] = ContextVar("praval_meters", default=())
+_tracked_budgets: ContextVar[Tuple[Tuple["UsageMeter", "BudgetConfig"], ...]] = (
+    ContextVar("praval_tracked_budgets", default=())
+)
 _correlation: ContextVar[Optional[str]] = ContextVar(
     "praval_meter_correlation", default=None
 )
@@ -32,6 +36,19 @@ _TOKEN_FIELDS = (
     "total_tokens",
 )
 
+ModelOperation = Literal[
+    "invoke",
+    "stream",
+    "continue",
+    "resume",
+    "embed",
+    "transcribe",
+    "speak",
+    "image",
+]
+ModelModality = Literal["chat", "embedding", "transcription", "speech", "image"]
+BudgetPolicy = Literal["warn", "stop", "downgrade_reasoning"]
+
 
 @dataclass(frozen=True)
 class ModelCall:
@@ -39,7 +56,7 @@ class ModelCall:
 
     provider: str
     model: str
-    operation: Literal["invoke", "stream", "continue", "resume"]
+    operation: ModelOperation
     round_index: Optional[int]
     attempt: int
     status: Literal["ok", "error", "cancelled"]
@@ -53,6 +70,8 @@ class ModelCall:
     correlation_id: Optional[str]
     response_id: Optional[str]
     reported_cost_usd: Optional[float] = None
+    modality: ModelModality = "chat"
+    units: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -119,9 +138,106 @@ class CostEstimate:
     complete: bool
 
 
+@dataclass(frozen=True)
+class BudgetViolation:
+    """Describes a budget limit that has been reached or exceeded."""
+
+    metric: Literal["input_tokens", "output_tokens", "total_tokens", "cost_usd"]
+    limit: float
+    actual: float
+    policy: BudgetPolicy
+    scope: str = "run"
+
+
+@dataclass(frozen=True)
+class BudgetConfig:
+    """Token and/or USD cost budget with a configurable enforcement policy."""
+
+    max_input_tokens: Optional[int] = None
+    max_output_tokens: Optional[int] = None
+    max_total_tokens: Optional[int] = None
+    max_cost_usd: Optional[float] = None
+    prices: Optional[PriceTable] = None
+    policy: BudgetPolicy = "stop"
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("max_input_tokens", self.max_input_tokens),
+            ("max_output_tokens", self.max_output_tokens),
+            ("max_total_tokens", self.max_total_tokens),
+        ):
+            if value is not None and value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.max_cost_usd is not None and (
+            not math.isfinite(self.max_cost_usd) or self.max_cost_usd <= 0
+        ):
+            raise ValueError("max_cost_usd must be a finite positive number")
+        if self.policy not in ("warn", "stop", "downgrade_reasoning"):
+            raise ValueError(
+                f"Unsupported budget policy {self.policy!r}; expected one of "
+                "'warn', 'stop', 'downgrade_reasoning'"
+            )
+
+    def evaluate(
+        self, meter: "UsageMeter", *, scope: str = "run"
+    ) -> Optional[BudgetViolation]:
+        """Return the first violated threshold for ``meter``, or ``None``."""
+        totals = meter.totals
+        if (
+            self.max_input_tokens is not None
+            and totals.input_tokens >= self.max_input_tokens
+        ):
+            return BudgetViolation(
+                metric="input_tokens",
+                limit=self.max_input_tokens,
+                actual=totals.input_tokens,
+                policy=self.policy,
+                scope=scope,
+            )
+        if (
+            self.max_output_tokens is not None
+            and totals.output_tokens >= self.max_output_tokens
+        ):
+            return BudgetViolation(
+                metric="output_tokens",
+                limit=self.max_output_tokens,
+                actual=totals.output_tokens,
+                policy=self.policy,
+                scope=scope,
+            )
+        if (
+            self.max_total_tokens is not None
+            and totals.total_tokens >= self.max_total_tokens
+        ):
+            return BudgetViolation(
+                metric="total_tokens",
+                limit=self.max_total_tokens,
+                actual=totals.total_tokens,
+                policy=self.policy,
+                scope=scope,
+            )
+        if self.max_cost_usd is not None:
+            actual_cost = (
+                meter.cost(self.prices).amount
+                if self.prices is not None
+                else totals.reported_cost_usd
+            )
+            if actual_cost >= self.max_cost_usd:
+                return BudgetViolation(
+                    metric="cost_usd",
+                    limit=self.max_cost_usd,
+                    actual=actual_cost,
+                    policy=self.policy,
+                    scope=scope,
+                )
+        return None
+
+
 def _copy_call(call: ModelCall) -> ModelCall:
     return replace(
-        call, usage=call.usage.model_copy(deep=True) if call.usage is not None else None
+        call,
+        usage=call.usage.model_copy(deep=True) if call.usage is not None else None,
+        units=dict(call.units) if call.units is not None else None,
     )
 
 
@@ -153,6 +269,7 @@ class UsageMeter:
         self._calls: deque[ModelCall] = deque(maxlen=max_records)
         self._totals = UsageTotals()
         self._models: Dict[Tuple[str, str], UsageTotals] = {}
+        self._modalities: Dict[str, UsageTotals] = {}
         self._reported: Dict[Tuple[str, str], int] = {}
         self._subscribers: Dict[object, Callable[[ModelCall], None]] = {}
         self._lock = threading.RLock()
@@ -165,6 +282,9 @@ class UsageMeter:
             self._calls.append(owned)
             self._totals = _add(self._totals, owned)
             self._models[key] = _add(self._models.get(key, UsageTotals()), owned)
+            self._modalities[owned.modality] = _add(
+                self._modalities.get(owned.modality, UsageTotals()), owned
+            )
             self._reported[key] = self._reported.get(key, 0) + int(
                 owned.usage is not None
             )
@@ -188,6 +308,11 @@ class UsageMeter:
         """Return independent totals for each provider/model pair."""
         with self._lock:
             return dict(self._models)
+
+    def totals_by_modality(self) -> Dict[str, UsageTotals]:
+        """Return independent totals for each modality (chat, embedding, etc.)."""
+        with self._lock:
+            return dict(self._modalities)
 
     @property
     def calls(self) -> Tuple[ModelCall, ...]:
@@ -255,16 +380,23 @@ class UsageMeter:
             self._calls.clear()
             self._totals = UsageTotals()
             self._models.clear()
+            self._modalities.clear()
             self._reported.clear()
 
     @contextmanager
-    def track(self) -> Iterator[UsageMeter]:
+    def track(self, *, budget: Optional[BudgetConfig] = None) -> Iterator[UsageMeter]:
         """Track calls from all agents/runtimes in this context, including workers."""
         current = _tracked.get()
         token = _tracked.set(current if self in current else (*current, self))
+        budget_token = None
+        if budget is not None:
+            current_budgets = _tracked_budgets.get()
+            budget_token = _tracked_budgets.set((*current_budgets, (self, budget)))
         try:
             yield self
         finally:
+            if budget_token is not None:
+                _tracked_budgets.reset(budget_token)
             _tracked.reset(token)
 
 
@@ -285,5 +417,8 @@ __all__ = [
     "Price",
     "PriceTable",
     "CostEstimate",
+    "BudgetConfig",
+    "BudgetViolation",
+    "BudgetExceededError",
     "correlation",
 ]

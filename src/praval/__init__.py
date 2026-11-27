@@ -30,6 +30,7 @@ from .composition import (
 from .config import PravalConfig, discover_config_path, load_config
 from .core.agent import Agent
 from .core.exceptions import (
+    BudgetExceededError,
     EmbeddingConfigurationError,
     HITLConfigurationError,
     InterventionRequired,
@@ -67,6 +68,7 @@ from .hitl import (
     SuspendedRunState,
     get_hitl_store,
 )
+from .metering import BudgetConfig
 from .model_runtime import ModelRuntime
 from .models import (
     AudioResponse,
@@ -279,6 +281,8 @@ __all__ = [
     "get_hitl_store",
     "InterventionRequired",
     "HITLConfigurationError",
+    "BudgetConfig",
+    "BudgetExceededError",
     "EmbeddingConfigurationError",
     # Provider errors
     "ProviderError",

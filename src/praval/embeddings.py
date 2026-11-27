@@ -6,11 +6,14 @@ import hashlib
 import json
 import math
 import os
+import time
 import urllib.request
 from typing import Any, Dict, Iterable, List, Optional
 
+from ._metering_runtime import record_non_chat_call
 from .core.exceptions import ProviderError
-from .models import ContentPart, EmbeddingRequest, EmbeddingResponse
+from .metering import UsageMeter
+from .models import ContentPart, EmbeddingRequest, EmbeddingResponse, Usage
 from .models.observation import ContentKind
 from .runtime_observation import (
     operation_span,
@@ -52,6 +55,7 @@ class EmbeddingRuntime:
             self.provider, 384
         )
         self.provider_options = dict(provider_options or {})
+        self.usage = UsageMeter()
         self._sentence_model: Any = None
         self._sentence_model_loaded = False
 
@@ -59,6 +63,7 @@ class EmbeddingRuntime:
         """Embed one input or a list of inputs."""
         request = self._build_request(inputs)
         provider = self._normalize_provider(request.provider or self.provider)
+        started = time.perf_counter()
         with operation_span(
             "embedding.invoke",
             attributes={
@@ -69,20 +74,48 @@ class EmbeddingRuntime:
         ) as span:
             for item in request.inputs:
                 record_content_reference(ContentKind.CONTEXT, item)
-            if provider in {"sentence-transformers", "local"}:
-                embeddings = self._embed_sentence_transformers(request.inputs)
-                raw = None
-            elif provider in {"openai", "openai-compatible"}:
-                embeddings, raw = self._embed_openai_compatible(request, provider)
-            elif provider == "gemini":
-                embeddings, raw = self._embed_gemini(request)
-            else:
-                raise ProviderError(f"Unsupported embedding provider: {provider}")
+            try:
+                if provider in {"sentence-transformers", "local"}:
+                    embeddings = self._embed_sentence_transformers(request.inputs)
+                    raw = None
+                elif provider in {"openai", "openai-compatible"}:
+                    embeddings, raw = self._embed_openai_compatible(request, provider)
+                elif provider == "gemini":
+                    embeddings, raw = self._embed_gemini(request)
+                else:
+                    raise ProviderError(f"Unsupported embedding provider: {provider}")
+            except Exception:
+                record_non_chat_call(
+                    provider=provider,
+                    model=request.model or "",
+                    operation="embed",
+                    modality="embedding",
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                    status="error",
+                    units={"input_count": len(request.inputs)},
+                    meter=self.usage,
+                )
+                raise
 
             dimensions = len(embeddings[0]) if embeddings else request.dimensions
             if dimensions is not None:
                 span.set_attribute("gen_ai.response.embedding_dimensions", dimensions)
             record_model_facts(provider=provider, model=request.model)
+            usage = self._extract_usage(raw)
+            record_non_chat_call(
+                provider=provider,
+                model=request.model or "",
+                operation="embed",
+                modality="embedding",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                status="ok",
+                usage=usage,
+                units={
+                    "input_count": len(request.inputs),
+                    **({"dimensions": dimensions} if dimensions is not None else {}),
+                },
+                meter=self.usage,
+            )
             return EmbeddingResponse(
                 embeddings=embeddings,
                 provider=provider,
@@ -90,6 +123,30 @@ class EmbeddingRuntime:
                 dimensions=dimensions,
                 raw=raw,
             )
+
+    @staticmethod
+    def _extract_usage(raw: Any) -> Optional[Usage]:
+        """Extract token usage from provider embedding responses when available."""
+        usage_obj = getattr(raw, "usage", None)
+        if usage_obj is None and isinstance(raw, dict):
+            usage_obj = raw.get("usage")
+        if usage_obj is None:
+            return None
+        if isinstance(usage_obj, dict):
+            prompt_tokens = usage_obj.get("prompt_tokens") or usage_obj.get(
+                "input_tokens"
+            )
+            total_tokens = usage_obj.get("total_tokens")
+        else:
+            prompt_tokens = getattr(usage_obj, "prompt_tokens", None) or getattr(
+                usage_obj, "input_tokens", None
+            )
+            total_tokens = getattr(usage_obj, "total_tokens", None)
+        if prompt_tokens is None and total_tokens is None:
+            return None
+        in_tok = int(prompt_tokens or 0)
+        tot_tok = int(total_tokens if total_tokens is not None else in_tok)
+        return Usage(input_tokens=in_tok, output_tokens=0, total_tokens=tot_tok)
 
     def embed_text(self, text: str) -> List[float]:
         """Embed a single text input and return the vector."""

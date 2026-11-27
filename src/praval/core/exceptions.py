@@ -172,3 +172,29 @@ class ProviderInvalidResponseError(ProviderError):
     """
 
     pass
+
+
+class BudgetExceededError(PravalError):
+    """Raised when a configured token or cost budget is exceeded under ``stop``."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        metric: str = "total_tokens",
+        limit: float = 0,
+        actual: float = 0,
+        scope: str = "run",
+        policy: str = "stop",
+    ) -> None:
+        self.metric = metric
+        self.limit = limit
+        self.actual = actual
+        self.scope = scope
+        self.policy = policy
+        if not message:
+            message = (
+                f"Budget exceeded ({scope} scope): {metric}={actual} reached "
+                f"limit {limit}"
+            )
+        super().__init__(message)
