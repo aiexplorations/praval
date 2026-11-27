@@ -8,7 +8,7 @@ This manages:
 - Experience-based learning patterns
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from .long_term_memory import LongTermMemory
@@ -277,27 +277,33 @@ class EpisodicMemory:
 
         return episodes
 
-    def archive_old_episodes(self, cutoff_days: Optional[int] = None):
-        """
-        Archive old episodic memories (implementation depends on requirements)
+    def archive_old_episodes(
+        self,
+        cutoff_days: Optional[int] = None,
+        agent_id: Optional[str] = None,
+    ) -> int:
+        """Delete episodic memories older than ``cutoff_days``.
 
         Args:
             cutoff_days: Days after which to archive (default: episode_lifetime_days)
+            agent_id: Optional agent ID filter
+
+        Returns:
+            Number of episodic memories archived (deleted).
         """
         if cutoff_days is None:
             cutoff_days = self.episode_lifetime_days
 
-        _ = datetime.now() - timedelta(days=cutoff_days)
-
-        # For now, this is a placeholder
-        # In a full implementation, you might:
-        # 1. Export old episodes to cold storage
-        # 2. Compress multiple episodes into summaries
-        # 3. Update importance scores based on age
-
-        # This would require additional Qdrant operations
-        # and possibly integration with external storage
-        pass
+        cutoff = datetime.now(timezone.utc) - timedelta(days=cutoff_days)
+        delete_where = getattr(self.long_term_memory, "delete_where", None)
+        if callable(delete_where):
+            deleted = delete_where(
+                agent_id=agent_id,
+                memory_types=[MemoryType.EPISODIC],
+                before=cutoff,
+            )
+            return deleted if isinstance(deleted, int) else 0
+        return 0
 
     def _calculate_conversation_importance(
         self, user_message: str, agent_response: str

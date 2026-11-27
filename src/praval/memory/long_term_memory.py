@@ -9,8 +9,8 @@ This provides persistent, vector-based storage for:
 """
 
 import logging
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Sequence
 
 try:
     import numpy as np
@@ -50,6 +50,9 @@ class LongTermMemory:
     - Semantic search capabilities
     - Memory importance scoring
     """
+
+    name: str = "qdrant"
+    persistent: bool = True
 
     def __init__(
         self,
@@ -480,3 +483,80 @@ class LongTermMemory:
         except Exception as e:
             logger.error(f"Qdrant health check failed: {e}")
             return False
+
+    def delete_where(
+        self,
+        *,
+        agent_id: Optional[str] = None,
+        memory_types: Optional[List[MemoryType]] = None,
+        before: Optional[datetime] = None,
+    ) -> int:
+        """Delete matching memories from Qdrant and return the count deleted."""
+        must_conditions: List[Any] = []
+        if agent_id is not None:
+            must_conditions.append(
+                models.FieldCondition(
+                    key="agent_id", match=models.MatchValue(value=agent_id)
+                )
+            )
+        if memory_types:
+            must_conditions.append(
+                models.FieldCondition(
+                    key="memory_type",
+                    match=models.MatchAny(any=[mt.value for mt in memory_types]),
+                )
+            )
+        if before is not None:
+            before_utc = (
+                before.astimezone(timezone.utc)
+                if before.tzinfo is not None
+                else before.replace(tzinfo=timezone.utc)
+            )
+            must_conditions.append(
+                models.FieldCondition(
+                    key="created_at",
+                    range=models.DatetimeRange(lt=before_utc),
+                )
+            )
+        q_filter = models.Filter(must=must_conditions) if must_conditions else None
+        count_result = self.client.count(
+            collection_name=self.collection_name,
+            count_filter=q_filter,
+            exact=True,
+        )
+        to_delete = int(getattr(count_result, "count", 0) or 0)
+        if to_delete == 0:
+            return 0
+        self.client.delete(
+            collection_name=self.collection_name,
+            points_selector=models.FilterSelector(filter=q_filter),
+        )
+        return to_delete
+
+    def record_access(self, memory_ids: Sequence[str], at: datetime) -> None:
+        """Persist updated access counts and timestamp for ``memory_ids``."""
+        at_iso = at.isoformat()
+        for memory_id in memory_ids:
+            entry = self.retrieve(memory_id)
+            if entry is None:
+                continue
+            try:
+                self.client.set_payload(
+                    collection_name=self.collection_name,
+                    payload={
+                        "accessed_at": at_iso,
+                        "access_count": int(entry.access_count) + 1,
+                    },
+                    points=[memory_id],
+                )
+            except Exception as e:
+                logger.warning(f"Failed to record access for memory {memory_id}: {e}")
+
+    def shutdown(self) -> None:
+        """Close the underlying Qdrant client if open."""
+        close_fn = getattr(self.client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as e:
+                logger.warning(f"Error closing Qdrant client: {e}")

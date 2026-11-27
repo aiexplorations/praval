@@ -144,6 +144,12 @@ name = "memory"
 stability = "optional"
 documentation = "guide/memory-system"
 exports = [
+  "MemoryBackend",
+  "MemoryBackendConfig",
+  "SupportsKnowledgeIndexing",
+  "SupportsAccessTracking",
+  "register_memory_backend",
+  "available_memory_backends",
   "MemoryManager",
   "MemoryType",
   "MemoryEntry",

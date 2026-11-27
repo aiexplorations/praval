@@ -12,9 +12,9 @@ import logging
 import os
 import tempfile
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 try:
     import chromadb
@@ -60,6 +60,9 @@ class EmbeddedVectorStore:
     - Scikit-learn for reliable similarity calculations
     - Automatic fallbacks for missing dependencies
     """
+
+    name: str = "chromadb"
+    persistent: bool = True
 
     def __init__(
         self,
@@ -328,6 +331,10 @@ class EmbeddedVectorStore:
             system = getattr(self.client, "_system", None)
             if system and hasattr(system, "stop"):
                 system.stop()
+            identifier = getattr(self.client, "_identifier", None)
+            cache = getattr(type(self.client), "_identifier_to_system", None)
+            if identifier is not None and isinstance(cache, dict):
+                cache.pop(identifier, None)
         except Exception as e:
             logger.debug(f"Embedded vector store shutdown error: {e}")
 
@@ -406,10 +413,17 @@ class EmbeddedVectorStore:
                 memory.embedding = self._generate_embedding(memory.content)
 
             # Prepare metadata for ChromaDB (must be simple types)
+            created_utc = (
+                memory.created_at.astimezone(timezone.utc)
+                if memory.created_at.tzinfo is not None
+                else memory.created_at.replace(tzinfo=timezone.utc)
+            )
             metadata = {
                 "agent_id": memory.agent_id,
                 "memory_type": memory.memory_type.value,
                 "created_at": memory.created_at.isoformat(),
+                "created_at_ts": float(created_utc.timestamp()),
+                "accessed_at": memory.accessed_at.isoformat(),
                 "importance": float(memory.importance),
                 "access_count": int(memory.access_count),
             }
@@ -514,25 +528,28 @@ class EmbeddedVectorStore:
             else:
                 where = {"$and": where_conditions}
 
-            # Add temporal filtering if specified
+            # Add temporal filtering if specified (numeric UTC epoch for offset safety)
             if query.temporal_filter:
                 temporal_conditions = []
-                # ChromaDB uses string comparison for ISO dates
                 if "after" in query.temporal_filter:
+                    after_dt = query.temporal_filter["after"]
+                    after_utc = (
+                        after_dt.astimezone(timezone.utc)
+                        if after_dt.tzinfo is not None
+                        else after_dt.replace(tzinfo=timezone.utc)
+                    )
                     temporal_conditions.append(
-                        {
-                            "created_at": {
-                                "$gte": query.temporal_filter["after"].isoformat()
-                            }
-                        }
+                        {"created_at_ts": {"$gte": float(after_utc.timestamp())}}
                     )
                 if "before" in query.temporal_filter:
+                    before_dt = query.temporal_filter["before"]
+                    before_utc = (
+                        before_dt.astimezone(timezone.utc)
+                        if before_dt.tzinfo is not None
+                        else before_dt.replace(tzinfo=timezone.utc)
+                    )
                     temporal_conditions.append(
-                        {
-                            "created_at": {
-                                "$lte": query.temporal_filter["before"].isoformat()
-                            }
-                        }
+                        {"created_at_ts": {"$lte": float(before_utc.timestamp())}}
                     )
 
                 # Add temporal conditions to existing where clause
@@ -864,6 +881,12 @@ class EmbeddedVectorStore:
                     reconstructed_metadata[key[5:]] = value
 
             # Create MemoryEntry
+            accessed_raw = metadata.get("accessed_at")
+            accessed_at = (
+                datetime.fromisoformat(accessed_raw)
+                if isinstance(accessed_raw, str)
+                else datetime.fromisoformat(metadata["created_at"])
+            )
             memory = MemoryEntry(
                 id=memory_id,
                 agent_id=metadata["agent_id"],
@@ -872,6 +895,7 @@ class EmbeddedVectorStore:
                 metadata=reconstructed_metadata,
                 embedding=embedding,
                 created_at=datetime.fromisoformat(metadata["created_at"]),
+                accessed_at=accessed_at,
                 importance=metadata.get("importance", 0.5),
                 access_count=metadata.get("access_count", 0),
             )
@@ -884,67 +908,98 @@ class EmbeddedVectorStore:
             )
             return None
 
+    def delete_where(
+        self,
+        *,
+        agent_id: Optional[str] = None,
+        memory_types: Optional[List[MemoryType]] = None,
+        before: Optional[datetime] = None,
+    ) -> int:
+        """Delete matching conversational memories and return the count deleted."""
+        target = (
+            self.memory_collection
+            if self.enable_collection_separation
+            else self.collection
+        )
+        conditions: List[Dict[str, Any]] = []
+        if agent_id is not None:
+            conditions.append({"agent_id": agent_id})
+        if memory_types:
+            type_values = [mt.value for mt in memory_types]
+            if len(type_values) == 1:
+                conditions.append({"memory_type": type_values[0]})
+            else:
+                conditions.append({"memory_type": {"$in": type_values}})
+        if before is not None:
+            before_utc = (
+                before.astimezone(timezone.utc)
+                if before.tzinfo is not None
+                else before.replace(tzinfo=timezone.utc)
+            )
+            conditions.append({"created_at_ts": {"$lt": float(before_utc.timestamp())}})
+        if not conditions:
+            where = None
+        elif len(conditions) == 1:
+            where = conditions[0]
+        else:
+            where = {"$and": conditions}
+        results = target.get(where=where) if where is not None else target.get()
+        ids = list(results.get("ids") or [])
+        if not ids:
+            return 0
+        target.delete(ids=ids)
+        return len(ids)
+
+    def record_access(self, memory_ids: Sequence[str], at: datetime) -> None:
+        """Persist updated access counts and timestamp in ChromaDB metadata."""
+        if not memory_ids:
+            return
+        at_iso = at.isoformat()
+        collections = (
+            [self.memory_collection, self.knowledge_collection]
+            if self.enable_collection_separation
+            else [self.collection]
+        )
+        remaining = list(dict.fromkeys(memory_ids))
+        for col in collections:
+            if not remaining:
+                break
+            try:
+                found = col.get(ids=remaining, include=["metadatas"])
+            except Exception:
+                continue
+            found_ids = list(found.get("ids") or [])
+            found_metas = list(found.get("metadatas") or [])
+            if not found_ids:
+                continue
+            updated_metas = []
+            for meta in found_metas:
+                new_meta = dict(meta or {})
+                new_meta["access_count"] = int(new_meta.get("access_count", 0)) + 1
+                new_meta["accessed_at"] = at_iso
+                updated_metas.append(new_meta)
+            col.update(ids=found_ids, metadatas=updated_metas)
+            found_set = set(found_ids)
+            remaining = [mid for mid in remaining if mid not in found_set]
+
     def index_knowledge_files(
         self, knowledge_path: Union[str, Path], agent_id: str
     ) -> int:
-        """Index knowledge files from a directory"""
-        knowledge_path = Path(knowledge_path)
+        """Index knowledge files from a directory using the shared loader."""
+        from .knowledge_loader import load_knowledge_entries
 
-        if not knowledge_path.exists():
-            raise ValueError(f"Knowledge base path does not exist: {knowledge_path}")
-
+        entries = load_knowledge_entries(
+            knowledge_path,
+            agent_id,
+            pdf_extractor=self._extract_pdf_text,
+        )
         indexed_count = 0
-        supported_extensions = {
-            ".txt",
-            ".md",
-            ".rst",
-            ".py",
-            ".js",
-            ".json",
-            ".yaml",
-            ".yml",
-            ".pdf",
-        }
-
-        # Recursively find and index files
-        for file_path in knowledge_path.rglob("*"):
-            if file_path.is_file() and file_path.suffix.lower() in supported_extensions:
-                try:
-                    # Handle PDF files differently from text files
-                    if file_path.suffix.lower() == ".pdf":
-                        content = self._extract_pdf_text(file_path)
-                        if not content or len(content.strip()) < 50:
-                            logger.warning(
-                                f"PDF file appears empty or unreadable: {file_path}"
-                            )
-                            continue
-                    else:
-                        content = file_path.read_text(encoding="utf-8", errors="ignore")
-
-                    # Create memory entry for the file
-                    memory = MemoryEntry(
-                        id=None,  # Will be auto-generated
-                        agent_id=agent_id,
-                        memory_type=MemoryType.SEMANTIC,
-                        content=content,
-                        metadata={
-                            "source_file": str(file_path),
-                            "file_type": file_path.suffix,
-                            "file_size": len(content),
-                            "indexed_at": datetime.now().isoformat(),
-                        },
-                        importance=0.8,  # Knowledge base files are important
-                    )
-
-                    self.store(memory)
-
-                    indexed_count += 1
-                    logger.debug(f"Indexed knowledge file: {file_path}")
-
-                except Exception as e:
-                    logger.warning(f"Failed to index file {file_path}: {e}")
-                    continue
-
+        for memory in entries:
+            try:
+                self.store(memory)
+                indexed_count += 1
+            except Exception as e:
+                logger.warning(f"Failed to store knowledge entry: {e}")
         logger.info(f"Indexed {indexed_count} knowledge files from {knowledge_path}")
         return indexed_count
 
