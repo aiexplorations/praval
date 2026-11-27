@@ -937,6 +937,24 @@ class AnthropicProvider:
             return False
         return True
 
+    @staticmethod
+    def _filter_sdk_params(fn: Any, call_params: Dict[str, Any]) -> Dict[str, Any]:
+        """Drop optional params (e.g. temperature) removed by newer Anthropic SDKs."""
+        if "temperature" not in call_params:
+            return call_params
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return call_params
+        params = sig.parameters
+        if "temperature" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return call_params
+        filtered = dict(call_params)
+        filtered.pop("temperature", None)
+        return filtered
+
     async def ainvoke(
         self,
         request: ModelRequest,
@@ -944,6 +962,7 @@ class AnthropicProvider:
     ) -> ModelResponse:
         """Invoke Anthropic natively via ``AsyncAnthropic``."""
         if not self._use_native_async():
+
             def _sync_invoke() -> ModelResponse:
                 try:
                     return self.invoke(request, tools)
@@ -951,7 +970,10 @@ class AnthropicProvider:
                     return self.invoke(request)
 
             return await asyncio.to_thread(_sync_invoke)
-        call_params = self._messages_params(request, tools=tools)
+        call_params = self._filter_sdk_params(
+            self.async_client.messages.create,
+            self._messages_params(request, tools=tools),
+        )
         response = await self.async_client.messages.create(**call_params)
         return self._messages_model_response(response, call_params)
 
@@ -966,29 +988,26 @@ class AnthropicProvider:
             return await asyncio.to_thread(
                 self.continue_with_tool_results, request, response, results
             )
+        assistant_content = response.metadata.get("anthropic_assistant_content")
         call_params = self._messages_params(request)
         transcript = response.metadata.get("anthropic_messages")
         if isinstance(transcript, list) and transcript:
             messages = list(transcript)
-        else:
+        elif isinstance(assistant_content, list):
             messages = list(call_params["messages"])
-            assistant_blocks = response.metadata.get("assistant_blocks") or []
-            messages.append({"role": "assistant", "content": assistant_blocks})
+            messages.append({"role": "assistant", "content": assistant_content})
+        else:
+            raise ProviderError("Anthropic tool continuation state is missing")
         messages.append(
             {
                 "role": "user",
-                "content": [
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": result.call_id,
-                        "content": result.content,
-                        "is_error": result.is_error,
-                    }
-                    for result in results
-                ],
+                "content": [self._anthropic_tool_result(result) for result in results],
             }
         )
         call_params["messages"] = messages
+        call_params = self._filter_sdk_params(
+            self.async_client.messages.create, call_params
+        )
         next_response = await self.async_client.messages.create(**call_params)
         return self._messages_model_response(next_response, call_params)
 
@@ -1010,7 +1029,8 @@ class AnthropicProvider:
         content_parts: List[str] = []
         final_message: Any = None
         if callable(stream_factory):
-            async with stream_factory(**call_params) as stream:
+            filtered = self._filter_sdk_params(stream_factory, call_params)
+            async with stream_factory(**filtered) as stream:
                 async for text in stream.text_stream:
                     if text:
                         content_parts.append(str(text))
@@ -1020,7 +1040,10 @@ class AnthropicProvider:
                     final_message = await get_final()
         else:
             call_params["stream"] = True
-            stream = await self.async_client.messages.create(**call_params)
+            filtered = self._filter_sdk_params(
+                self.async_client.messages.create, call_params
+            )
+            stream = await self.async_client.messages.create(**filtered)
             async for event in stream:
                 delta = getattr(event, "delta", None)
                 text = getattr(delta, "text", None) if delta is not None else None

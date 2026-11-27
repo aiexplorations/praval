@@ -1734,6 +1734,7 @@ class OpenAIProvider:
     ) -> ModelResponse:
         """Execute a non-streaming request natively via ``AsyncOpenAI``."""
         if not self._use_native_async():
+
             def _sync_invoke() -> ModelResponse:
                 try:
                     return self.invoke(request, tools)
@@ -1760,7 +1761,7 @@ class OpenAIProvider:
         request: ModelRequest,
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> ModelResponse:
-        call_params = self._responses_params(request, tools=tools)
+        call_params = self._responses_params(request)
         prepared = self._model_request_params("responses", call_params)
         response = await self.async_client.responses.create(**prepared)
         return self._responses_model_response(response, call_params)
@@ -1890,8 +1891,7 @@ class OpenAIProvider:
         request: ModelRequest,
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncIterator[ModelEvent]:
-        call_params = self._responses_params(request, tools=tools)
-        call_params["stream"] = True
+        call_params = self._responses_params(request, stream=True)
         prepared = self._model_request_params("responses", call_params)
         content_parts: List[str] = []
         usage: Optional[Usage] = None

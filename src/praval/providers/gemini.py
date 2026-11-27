@@ -800,9 +800,8 @@ class GeminiProvider:
         ) as response:
             body_text = await response.text()
             if response.status >= 400:
-                raise ProviderError(
-                    f"Gemini HTTP {response.status}: {self._redact(body_text[:500])}"
-                )
+                redacted = _redact_secret(body_text[:500], self.api_key)
+                raise ProviderError(f"Gemini HTTP {response.status}: {redacted}")
             return dict(json.loads(body_text))
 
     async def _apost_stream(
@@ -824,9 +823,8 @@ class GeminiProvider:
         ) as response:
             if response.status >= 400:
                 body_text = await response.text()
-                raise ProviderError(
-                    f"Gemini HTTP {response.status}: {self._redact(body_text[:500])}"
-                )
+                redacted = _redact_secret(body_text[:500], self.api_key)
+                raise ProviderError(f"Gemini HTTP {response.status}: {redacted}")
             async for raw_line in response.content:
                 line = raw_line.decode("utf-8").strip()
                 if not line.startswith("data:"):
@@ -843,6 +841,7 @@ class GeminiProvider:
     ) -> ModelResponse:
         """Invoke Gemini natively via aiohttp."""
         if not self._use_native_async():
+
             def _sync_invoke() -> ModelResponse:
                 try:
                     return self.invoke(request, tools)
