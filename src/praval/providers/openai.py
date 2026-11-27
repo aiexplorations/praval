@@ -1746,14 +1746,45 @@ class OpenAIProvider:
             return await self._ainvoke_responses(request, tools=tools)
         return await self._ainvoke_chat_completions(request, tools=tools)
 
+    async def _acreate_model_request(
+        self, endpoint: str, params: Dict[str, Any]
+    ) -> Any:
+        """Async parameter negotiation mirroring ``_create_model_request``."""
+        prepared = self._model_request_params(endpoint, params)
+        create = (
+            self.async_client.responses.create
+            if endpoint == "responses"
+            else self.async_client.chat.completions.create
+        )
+        policy: Optional[Dict[str, Optional[str]]] = None
+        for attempt in range(2):
+            try:
+                with provider_request() as report:
+                    response = await create(**prepared)
+                    if report is not None:
+                        report.finish(self._request_usage_response(response))
+                if policy is not None:
+                    self._remember_parameter_policy(endpoint, params, policy)
+                return response
+            except Exception as exc:
+                policy = (
+                    self._parameter_repair(exc, prepared)
+                    if attempt == 0
+                    and params.get("_praval_parameter_recovery", True) is True
+                    else None
+                )
+                if policy is None:
+                    raise
+                self._apply_parameter_policy(prepared, policy)
+        raise AssertionError("Unreachable parameter recovery state")
+
     async def _ainvoke_chat_completions(
         self,
         request: ModelRequest,
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> ModelResponse:
         call_params = self._chat_completion_params(request, tools=tools)
-        prepared = self._model_request_params("chat.completions", call_params)
-        response = await self.async_client.chat.completions.create(**prepared)
+        response = await self._acreate_model_request("chat.completions", call_params)
         return self._chat_model_response(response, call_params)
 
     async def _ainvoke_responses(
@@ -1762,8 +1793,7 @@ class OpenAIProvider:
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> ModelResponse:
         call_params = self._responses_params(request)
-        prepared = self._model_request_params("responses", call_params)
-        response = await self.async_client.responses.create(**prepared)
+        response = await self._acreate_model_request("responses", call_params)
         return self._responses_model_response(response, call_params)
 
     async def acontinue_with_tool_results(

@@ -602,3 +602,96 @@ def test_cancellation_during_retry_backoff_stops_without_retrying() -> None:
             assert attempts["count"] == 1
 
         asyncio.run(_run())
+
+
+def test_gemini_async_http_429_maps_to_rate_limit_error_with_retry_after() -> None:
+    class _RateLimitResp:
+        status = 429
+        reason = "Too Many Requests"
+        headers = {"Retry-After": "12"}
+
+        async def __aenter__(self) -> "_RateLimitResp":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def text(self) -> str:
+            return '{"error":{"code":429,"message":"Rate limit exceeded"}}'
+
+    class _FakeSession:
+        closed = False
+
+        def post(self, url: str, **kwargs: Any) -> _RateLimitResp:
+            return _RateLimitResp()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    with patch.dict("os.environ", {"GEMINI_API_KEY": "gem-test"}):
+        provider = GeminiProvider(
+            AgentConfig(provider="gemini", model="gemini-3.5-flash")
+        )
+        provider._async_session = _FakeSession()
+
+        async def _run() -> None:
+            req = ModelRequest(
+                provider="gemini",
+                model="gemini-3.5-flash",
+                messages=[ModelMessage(role="user", content="hi")],
+            )
+            with pytest.raises(ProviderRateLimitError) as exc_info:
+                await provider.ainvoke(req)
+            assert exc_info.value.retryable is True
+            assert exc_info.value.retry_after_seconds == 12.0
+
+        asyncio.run(_run())
+
+
+def test_openai_async_parameter_negotiation_recovers_max_tokens() -> None:
+    seen_calls: List[Dict[str, Any]] = []
+
+    async def _fake_create(**kwargs: Any) -> Any:
+        seen_calls.append(dict(kwargs))
+        if "max_tokens" in kwargs:
+            err: Any = ValueError(
+                "Unsupported parameter: 'max_tokens' is not supported with this "
+                "model. Use 'max_completion_tokens' instead."
+            )
+            err.status_code = 400
+            raise err
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="recovered", tool_calls=None)
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+        )
+
+    fake_async = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_fake_create)),
+        close=lambda: asyncio.sleep(0),
+    )
+
+    with (
+        patch.dict("os.environ", {"OPENAI_API_KEY": "sk-test"}),
+        patch("openai.OpenAI", return_value=SimpleNamespace()),
+        patch("openai.AsyncOpenAI", return_value=fake_async),
+    ):
+        provider = OpenAIProvider(AgentConfig(provider="openai", model="custom-model"))
+
+        async def _run() -> None:
+            req = ModelRequest(
+                provider="openai",
+                model="custom-model",
+                messages=[ModelMessage(role="user", content="hi")],
+                provider_options={"endpoint": "chat.completions"},
+            )
+            resp = await provider.ainvoke(req)
+            assert resp.content == "recovered"
+            assert len(seen_calls) == 2
+            assert "max_tokens" in seen_calls[0]
+            assert "max_completion_tokens" in seen_calls[1]
+
+        asyncio.run(_run())

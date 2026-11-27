@@ -177,7 +177,10 @@ class AnthropicProvider:
         request: ModelRequest,
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> ModelResponse:
-        call_params = self._messages_params(request, tools=tools)
+        call_params = self._filter_sdk_params(
+            self.client.messages.create,
+            self._messages_params(request, tools=tools),
+        )
         response = self.client.messages.create(**call_params)
         return self._messages_model_response(response, call_params)
 

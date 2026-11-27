@@ -43,8 +43,10 @@ and totals by provider/model remain exact after records are evicted.
 `metadata["model_calls"]` holds its request records and
 `metadata["usage_complete"]` reports whether every request succeeded and supplied
 usage. Missing usage stays unknown; zero usage is a reported value.
-`UsageTotals.failed_calls` counts errors, while `unreported_calls` counts successful
-requests without usage. `complete` is false for either condition.
+`UsageTotals.failed_calls` counts errors, `cancelled_calls` counts cancelled
+requests (`ModelCall.status == "cancelled"`), and `unreported_calls` counts
+successful requests without usage. `complete` is false when any of those
+occur.
 
 Streaming adds a `model_call` event for each completed request before `final`.
 Provider usage snapshots are not added repeatedly. A subscriber receives records

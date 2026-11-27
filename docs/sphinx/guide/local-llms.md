@@ -31,11 +31,11 @@ agent = Agent(
 )
 ```
 
-## Conservative Defaults
+## Default Capabilities
 
-Local profiles enable text and native streaming by default. Tools, JSON schema
-mode, multimodal input, and reasoning are rejected unless you opt into a richer
-profile:
+Local and `openai-compatible` profiles enable text, tools, and native streaming
+by default. JSON schema mode, multimodal input, and reasoning remain opt-in
+unless you select a richer profile or override capabilities:
 
 ```python
 response = agent.generate(
@@ -50,8 +50,9 @@ response = agent.generate(
 )
 ```
 
-Only override capabilities you have verified on the specific server, model, and
-endpoint.
+For a local model that does not support tool calling, opt out explicitly with
+`provider_options={"capabilities": {"tools": False}}`. Only override
+capabilities you have verified on the specific server, model, and endpoint.
 
 ## Ollama discovery and context
 
@@ -72,13 +73,13 @@ an overriding context setting and requires a server restart. Discovery can
 fail when the server is down or the model is missing. Output budgets above a
 discovered limit fail before inference.
 
-Native per-request context control is planned for Praval v0.8.5. The proposed
-`provider_options={"context_tokens": 32768}` will map to `options.num_ctx` on
-Ollama's native `/api/chat`, including subsequent tool rounds. This setting is
-not implemented in v0.8.4. Applications choose the allocation and budget their
-prompts and generation against it. Model maximum, requested context and observed
-loaded context must remain separate. See the
-[v0.8.5 context plan](https://github.com/aiexplorations/praval/blob/release/v0.8.4/plans/praval-v0.8.5-ollama-context.md).
+Native per-request context control is supported via the `ollama-native`
+provider using `provider_options={"context_tokens": 32768}`, which maps to
+`options.num_ctx` on Ollama's native `/api/chat` across initial calls, tool
+continuations, streams, and HITL resume. Applications choose the allocation and
+budget their prompts and generation against it. Model maximum, requested context
+and observed loaded context remain separate. See the
+[v0.8.5 release plan](https://github.com/aiexplorations/praval/blob/release/v0.8.5/plans/praval-v0.8.5-plan.md).
 
 ## Base URL Safety
 

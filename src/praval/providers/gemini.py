@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import io
 import json
 import os
 import urllib.error
@@ -800,8 +801,13 @@ class GeminiProvider:
         ) as response:
             body_text = await response.text()
             if response.status >= 400:
-                redacted = _redact_secret(body_text[:500], self.api_key)
-                raise ProviderError(f"Gemini HTTP {response.status}: {redacted}")
+                raise urllib.error.HTTPError(
+                    url=self._method_url(method),
+                    code=response.status,
+                    msg=str(getattr(response, "reason", "") or ""),
+                    hdrs=getattr(response, "headers", None),  # type: ignore[arg-type]
+                    fp=io.BytesIO(body_text.encode("utf-8")),
+                )
             return dict(json.loads(body_text))
 
     async def _apost_stream(
@@ -823,8 +829,13 @@ class GeminiProvider:
         ) as response:
             if response.status >= 400:
                 body_text = await response.text()
-                redacted = _redact_secret(body_text[:500], self.api_key)
-                raise ProviderError(f"Gemini HTTP {response.status}: {redacted}")
+                raise urllib.error.HTTPError(
+                    url=self._method_url(method, stream=True),
+                    code=response.status,
+                    msg=str(getattr(response, "reason", "") or ""),
+                    hdrs=getattr(response, "headers", None),  # type: ignore[arg-type]
+                    fp=io.BytesIO(body_text.encode("utf-8")),
+                )
             async for raw_line in response.content:
                 line = raw_line.decode("utf-8").strip()
                 if not line.startswith("data:"):
