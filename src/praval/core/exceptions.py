@@ -198,3 +198,26 @@ class BudgetExceededError(PravalError):
                 f"limit {limit}"
             )
         super().__init__(message)
+
+
+class PursueCheckError(PravalError):
+    """Raised when a check callable raises an exception during ``pursue()``."""
+
+    def __init__(self, message: str, *, result: Any) -> None:
+        self.result = result
+        super().__init__(message)
+
+
+class PursuitFailedError(PravalError):
+    """Raised when ``pursue(..., on_exhausted='raise')`` finishes without passing."""
+
+    def __init__(self, message: str = "", *, result: Any) -> None:
+        self.result = result
+        if not message:
+            stopped = getattr(result, "stopped_by", "exhausted")
+            attempts = len(getattr(result, "attempts", ()))
+            message = (
+                f"Pursuit did not pass after {attempts} attempt(s) "
+                f"(stopped_by={stopped})"
+            )
+        super().__init__(message)

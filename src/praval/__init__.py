@@ -56,7 +56,7 @@ from .core.reef import (
 from .core.registry import get_registry, register_agent
 
 # Enhanced agent decorator with memory support (v0.7.0+)
-from .decorators import achat, agent, broadcast, chat, get_agent_info
+from .decorators import achat, agent, apursue, broadcast, chat, get_agent_info, pursue
 from .embeddings import EmbeddingRuntime
 from .hitl import (
     HITLService,
@@ -263,6 +263,8 @@ __all__ = [
     # Communication and composition
     "chat",
     "achat",
+    "pursue",
+    "apursue",
     "broadcast",
     "get_agent_info",
     "agent_pipeline",

@@ -93,6 +93,7 @@ What To Read
    guide/model-runtime
    guide/usage-metering
    guide/decisions
+   guide/pursue
    guide/providers
    guide/local-llms
    guide/streaming

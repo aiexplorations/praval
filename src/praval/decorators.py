@@ -932,6 +932,74 @@ def _discard_future_outcome(future: Any) -> None:
         future.exception()
 
 
+def pursue(
+    task: str,
+    *,
+    check: Any,
+    max_attempts: int = 3,
+    feedback: Any = None,
+    history: Any = "isolated",
+    commit: Any = "none",
+    budget: Any = None,
+    timeout: Optional[float] = None,
+    stop_on_repeat: bool = True,
+    on_exhausted: Any = "return_last",
+    **call_options: Any,
+) -> Any:
+    """Run ``Agent.pursue()`` on the current ``@agent`` handler's agent."""
+    if not hasattr(_agent_context, "agent") or _agent_context.agent is None:
+        raise RuntimeError(
+            "pursue() can only be used within @agent decorated functions"
+        )
+    return _agent_context.agent.pursue(
+        task,
+        check=check,
+        max_attempts=max_attempts,
+        feedback=feedback,
+        history=history,
+        commit=commit,
+        budget=budget,
+        timeout=timeout,
+        stop_on_repeat=stop_on_repeat,
+        on_exhausted=on_exhausted,
+        **call_options,
+    )
+
+
+async def apursue(
+    task: str,
+    *,
+    check: Any,
+    max_attempts: int = 3,
+    feedback: Any = None,
+    history: Any = "isolated",
+    commit: Any = "none",
+    budget: Any = None,
+    timeout: Optional[float] = None,
+    stop_on_repeat: bool = True,
+    on_exhausted: Any = "return_last",
+    **call_options: Any,
+) -> Any:
+    """Async version of ``pursue()`` for use within async ``@agent`` handlers."""
+    if not hasattr(_agent_context, "agent") or _agent_context.agent is None:
+        raise RuntimeError(
+            "apursue() can only be used within @agent decorated functions"
+        )
+    return await _agent_context.agent.apursue(
+        task,
+        check=check,
+        max_attempts=max_attempts,
+        feedback=feedback,
+        history=history,
+        commit=commit,
+        budget=budget,
+        timeout=timeout,
+        stop_on_repeat=stop_on_repeat,
+        on_exhausted=on_exhausted,
+        **call_options,
+    )
+
+
 def broadcast(
     data: Dict[str, Any],
     channel: Optional[str] = None,
