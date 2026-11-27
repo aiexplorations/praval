@@ -1,5 +1,12 @@
 """Provider-neutral evaluation contracts, datasets, and persistence."""
 
+from .calibration import (
+    BrierScoreMetric,
+    CalibrationBin,
+    CalibrationReport,
+    brier_score,
+    expected_calibration_error,
+)
 from .context import evaluation_call_scope, is_evaluation_call
 from .dataset import (
     EvalDatasetError,
@@ -83,6 +90,9 @@ __all__ = [
     "AgentJudge",
     "AgentEvaluationTarget",
     "AttemptStatus",
+    "BrierScoreMetric",
+    "CalibrationBin",
+    "CalibrationReport",
     "EvalDatasetError",
     "EvalRunner",
     "EvalCase",
@@ -134,11 +144,13 @@ __all__ = [
     "TerminalSuccessMetric",
     "ToolCallMatchMetric",
     "available_metrics",
+    "brier_score",
     "builtin_metrics",
     "evaluation_call_scope",
     "compare_evaluation_runs",
     "discover_metric_plugins",
     "evaluate_gate",
+    "expected_calibration_error",
     "is_evaluation_call",
     "load_jsonl_suite",
     "promote_evaluation_baseline",

@@ -31,8 +31,12 @@ Validation errors are ordinary Pydantic `ValueError` failures.
 
 ## Metrics, gates, and plugins
 
-- `Metric`, `ExactMatchMetric`, `TerminalSuccessMetric`, and
-  `ToolCallMatchMetric` are asynchronous provider-free metrics.
+- `Metric`, `ExactMatchMetric`, `TerminalSuccessMetric`,
+  `ToolCallMatchMetric`, and `BrierScoreMetric` are asynchronous provider-free
+  metrics.
+- `brier_score()`, `expected_calibration_error()`, `CalibrationBin`, and
+  `CalibrationReport` measure probabilistic calibration (Brier score and
+  Expected Calibration Error) over labelled datasets.
 - `builtin_metrics()`, `discover_metric_plugins()`, and `available_metrics()`
   expose deterministic plugin discovery under `METRIC_ENTRY_POINT_GROUP`.
 - `MetricPluginError` reports malformed, duplicate, or conflicting plugins.

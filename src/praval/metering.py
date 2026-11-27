@@ -45,8 +45,11 @@ ModelOperation = Literal[
     "transcribe",
     "speak",
     "image",
+    "decide",
 ]
-ModelModality = Literal["chat", "embedding", "transcription", "speech", "image"]
+ModelModality = Literal[
+    "chat", "embedding", "transcription", "speech", "image", "decision"
+]
 BudgetPolicy = Literal["warn", "stop", "downgrade_reasoning"]
 
 

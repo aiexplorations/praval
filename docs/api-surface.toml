@@ -239,6 +239,9 @@ exports = [
   "AgentJudge",
   "AgentEvaluationTarget",
   "AttemptStatus",
+  "BrierScoreMetric",
+  "CalibrationBin",
+  "CalibrationReport",
   "EvalDatasetError",
   "EvalRunner",
   "EvalCase",
@@ -290,11 +293,13 @@ exports = [
   "TerminalSuccessMetric",
   "ToolCallMatchMetric",
   "available_metrics",
+  "brier_score",
   "builtin_metrics",
   "evaluation_call_scope",
   "compare_evaluation_runs",
   "discover_metric_plugins",
   "evaluate_gate",
+  "expected_calibration_error",
   "is_evaluation_call",
   "load_jsonl_suite",
   "promote_evaluation_baseline",
@@ -366,3 +371,8 @@ exports = [
 name = "praval.metering"
 documentation = "guide/usage-metering"
 exports = ["ModelCall", "UsageMeter", "UsageTotals", "Price", "PriceTable", "CostEstimate", "BudgetConfig", "BudgetViolation", "BudgetExceededError", "correlation"]
+
+[[submodules]]
+name = "praval.decide"
+documentation = "guide/decisions"
+exports = ["Noul", "Choice", "Score", "DecisionResult", "DecisionProvider", "JevDecisionAdapter", "DecisionRuntime"]
