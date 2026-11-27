@@ -29,6 +29,10 @@ exports = [
   "TranscriptionRequest",
   "Usage",
   "ModelRuntime",
+  "RunCheckpoint",
+  "CheckpointHook",
+  "InMemoryCheckpointStore",
+  "SQLiteCheckpointStore",
   "get_provider_registry",
   "reset_provider_registry",
 ]

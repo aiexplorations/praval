@@ -74,6 +74,8 @@ the same keyword options and apply them the same way:
 | `metadata` | User metadata for tracing and diagnostics. |
 | `stream_options` | Streaming options such as usage inclusion. |
 | `max_tool_rounds` | Tool-round limit for this call. |
+| `checkpoint_hook` | Optional `CheckpointHook` store or callback receiving `RunCheckpoint` snapshots. |
+| `run_id` | Optional run identifier used as the key for durable checkpoints. |
 | `allowed_tool_names` | Send only these registered tools; an unknown name raises `ValueError` before anything is sent. |
 | `additional_system_message` | A system message placed first in this request only; it is not stored in history. |
 
@@ -107,7 +109,20 @@ no question left to pair it with.
 `max_history` limits the number of non-system messages kept. Trimming removes
 the oldest whole units, where a unit is a user message and everything up to the
 next user message, so an assistant tool turn is never separated from its tool
-results. System messages are always kept and do not count towards the limit.
+results.
+
+## Durable Checkpoints
+
+Pass `checkpoint_hook` (an `InMemoryCheckpointStore`, `SQLiteCheckpointStore`,
+any `CheckpointHook` implementation, or a callable receiving `RunCheckpoint`)
+and an optional `run_id` to `generate()`, `agenerate()`, `stream()`, or
+`astream()`. Praval persists serializable `RunCheckpoint` snapshots after tool
+execution (`after_tools`), after each intermediate model round (`after_round`),
+and on completion (`completed`). Resume with
+`agent.resume_from_checkpoint(run_id, checkpoint_hook=store)` or
+`await agent.aresume_from_checkpoint(...)` to restore provider transcripts,
+completed tool results, and `provider_options` without repeating completed tool
+calls. System messages are always kept and do not count towards the limit.
 The newest unit is always kept, even when it alone exceeds the limit; with
 `max_history=0` the agent keeps its system messages and the current exchange
 only.
