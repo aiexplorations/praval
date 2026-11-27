@@ -1815,7 +1815,7 @@ class OpenAIProvider:
             call_params["input"] = [
                 {
                     "type": "function_call_output",
-                    "call_id": result.call_id,
+                    "call_id": result.tool_call_id,
                     "output": result.content,
                 }
                 for result in results
@@ -1842,7 +1842,7 @@ class OpenAIProvider:
             messages.append(
                 {
                     "role": "tool",
-                    "tool_call_id": result.call_id,
+                    "tool_call_id": result.tool_call_id,
                     "content": result.content,
                 }
             )

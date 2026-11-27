@@ -1,0 +1,128 @@
+{
+  "server": "ollama",
+  "server_version": "0.40.16",
+  "results": [
+    {
+      "model": "qwen3.5:2b",
+      "digest": "324d162be6ca",
+      "checks": {
+        "v1_regression": {
+          "passed": true,
+          "duration_ms": 4610.2,
+          "content_preview": "OK"
+        },
+        "native_context_tokens": {
+          "passed": true,
+          "duration_ms": 3952.3,
+          "requested_context_tokens": 8192,
+          "ollama_native": true
+        },
+        "dependent_tools": {
+          "passed": true,
+          "duration_ms": 3642.8,
+          "tool_calls": [
+            "lookup_account_id:alice",
+            "lookup_balance:acct_9042"
+          ],
+          "content_preview": "The account ID for 'alice' is **acct_9042**. The current balance for this account is **$412.50**."
+        },
+        "structured_output": {
+          "passed": true,
+          "duration_ms": 2877.5,
+          "parsed": {
+            "status": "ok",
+            "count": 3
+          }
+        },
+        "live_streaming_with_tools": {
+          "passed": true,
+          "duration_ms": 4432.3,
+          "event_types": [
+            "delta",
+            "final",
+            "model_call",
+            "round_start",
+            "start",
+            "tool_call",
+            "tool_result"
+          ]
+        }
+      }
+    },
+    {
+      "model": "qwen3.5:4b",
+      "digest": "2a654d98e6fb",
+      "checks": {
+        "v1_regression": {
+          "passed": true,
+          "duration_ms": 4740.0,
+          "content_preview": "OK"
+        },
+        "native_context_tokens": {
+          "passed": true,
+          "duration_ms": 3541.1,
+          "requested_context_tokens": 8192,
+          "ollama_native": true
+        },
+        "dependent_tools": {
+          "passed": true,
+          "duration_ms": 4973.3,
+          "tool_calls": [
+            "lookup_account_id:alice",
+            "lookup_balance:acct_9042"
+          ],
+          "content_preview": "The balance for account 'alice' (acct_9042) is $412.50."
+        },
+        "structured_output": {
+          "passed": false,
+          "error_type": "ProviderInvalidResponseError",
+          "error": "Response from provider 'openai-compatible' model 'qwen3.5:4b' is not valid JSON: Expecting value: line 1 column 1 (char 0)"
+        },
+        "live_streaming_with_tools": {
+          "passed": true,
+          "duration_ms": 5651.0,
+          "event_types": [
+            "delta",
+            "final",
+            "model_call",
+            "round_start",
+            "start",
+            "tool_call",
+            "tool_result"
+          ]
+        }
+      }
+    }
+  ],
+  "omlx_results": [
+    {
+      "server": "omlx",
+      "model": "Qwen3.5-9B-MLX-4bit",
+      "checks": {
+        "dependent_tools": {
+          "passed": true,
+          "duration_ms": 3285.7,
+          "tool_calls": [
+            "lookup_account_id:alice",
+            "lookup_balance:acct_9042"
+          ],
+          "content_preview": "The balance for username 'alice' (account ID: acct_9042) is $412.50."
+        },
+        "live_streaming_with_tools": {
+          "passed": true,
+          "duration_ms": 1555.5,
+          "event_types": [
+            "delta",
+            "final",
+            "model_call",
+            "round_start",
+            "start",
+            "tool_call",
+            "tool_result",
+            "usage"
+          ]
+        }
+      }
+    }
+  ]
+}
