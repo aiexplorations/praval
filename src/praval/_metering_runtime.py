@@ -34,6 +34,10 @@ def call_dict(call: ModelCall, *, compact: bool = False) -> Dict[str, Any]:
     }
     if call.reported_cost_usd is None:
         data.pop("reported_cost_usd", None)
+    if call.modality == "chat":
+        data.pop("modality", None)
+    if call.units is None:
+        data.pop("units", None)
     return (
         {key: value for key, value in data.items() if value is not None}
         if compact
@@ -51,8 +55,10 @@ def _restore_call(value: Dict[str, Any]) -> ModelCall:
         "parent_run_id",
         "correlation_id",
         "response_id",
+        "units",
     ):
         data.setdefault(field, None)
+    data.setdefault("modality", "chat")
     data["started_at"] = datetime.fromisoformat(data["started_at"])
     if data.get("usage") is not None:
         data["usage"] = Usage.model_validate(data["usage"])
@@ -70,6 +76,8 @@ class RunCapture:
     ) -> None:
         self.runtime = runtime
         self.meter = UsageMeter()
+        self.budget: Optional[Any] = None
+        self.budget_events: List[Dict[str, Any]] = []
         self.has_reported_usage = False
         parent = _capture.get()
         states = _active_states()
@@ -179,6 +187,8 @@ class RunCapture:
                 "complete": totals.cost_reported_calls == totals.calls
                 and not self._historical_usage_unknown,
             }
+        if self.budget_events:
+            response.metadata["budget_events"] = list(self.budget_events)
         # Preserve None when no request reported usage, rather than inventing
         # a zero-token provider report.
         if self.has_reported_usage:
@@ -186,6 +196,54 @@ class RunCapture:
                 **{name: getattr(totals, name) for name in Usage.model_fields}
             )
         return response
+
+
+def get_active_run_capture() -> Optional[RunCapture]:
+    """Return the active RunCapture in this context, if any."""
+    return _capture.get()
+
+
+def record_non_chat_call(
+    *,
+    provider: str,
+    model: str,
+    operation: Any,
+    modality: Any,
+    duration_ms: float,
+    status: str = "ok",
+    usage: Optional[Usage] = None,
+    units: Optional[Dict[str, Any]] = None,
+    agent_name: Optional[str] = None,
+    meter: Optional[UsageMeter] = None,
+    run_id: Optional[str] = None,
+    response_id: Optional[str] = None,
+) -> ModelCall:
+    """Record a non-chat provider call (embedding, transcription, speech, image)."""
+    call = ModelCall(
+        provider=provider,
+        model=model,
+        operation=operation,
+        modality=modality,
+        round_index=None,
+        attempt=1,
+        status=cast(Any, status),
+        usage=usage,
+        duration_ms=duration_ms,
+        started_at=datetime.now(timezone.utc),
+        agent_name=agent_name,
+        call_id=str(uuid.uuid4()),
+        run_id=run_id,
+        parent_run_id=None,
+        correlation_id=_correlation.get(),
+        response_id=response_id,
+        units=dict(units) if units is not None else None,
+    )
+    meters = list(_tracked.get())
+    if meter is not None and meter not in meters:
+        meters.append(meter)
+    for target in meters:
+        target.record(call)
+    return call
 
 
 def capture_calls() -> List[Dict[str, Any]]:

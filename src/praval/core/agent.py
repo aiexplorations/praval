@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import threading
+import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -63,6 +64,7 @@ _RUNTIME_OPTION_NAMES: Tuple[str, ...] = (
     "max_tool_rounds",
     "checkpoint_hook",
     "run_id",
+    "budget",
 )
 # Options applied by the agent itself before the runtime is called.
 _CALL_CONTROL_NAMES: Tuple[str, ...] = (
@@ -227,6 +229,7 @@ class Agent:
         hitl_enabled: bool = False,
         hitl_db_path: Optional[str] = None,
         reasoning: Optional[Union[str, Dict[str, Any], ReasoningConfig]] = None,
+        budget: Optional[Any] = None,
     ):
         """
         Initialize a new Agent.
@@ -302,6 +305,7 @@ class Agent:
             config=self.config,
             usage=self.usage,
             agent_name=self.name,
+            budget=budget,
         )
 
         # Setup memory system
@@ -685,6 +689,7 @@ class Agent:
     ) -> str:
         """Transcribe request-based audio without changing chat history."""
         run_id = str(uuid.uuid4())
+        started = time.perf_counter()
         with self._observation_scope(run_id, "transcription"):
             record_content_reference(ContentKind.MEDIA, audio, media_type=mime_type)
             transcribe = getattr(self.provider, "transcribe", None)
@@ -693,30 +698,69 @@ class Agent:
                     f"Provider '{self.provider_name}' does not support "
                     "audio transcription"
                 )
-            response = transcribe(
-                TranscriptionRequest(
-                    audio=audio,
-                    provider=self.provider_name,
-                    model=model,
-                    filename=filename,
-                    mime_type=mime_type,
-                    language=language,
-                    prompt=prompt,
-                    response_format=response_format,
-                    temperature=temperature,
-                    provider_options=provider_options or {},
-                    timeout=timeout,
-                    metadata=metadata or {},
+            from .._metering_runtime import record_non_chat_call
+
+            try:
+                response = transcribe(
+                    TranscriptionRequest(
+                        audio=audio,
+                        provider=self.provider_name,
+                        model=model,
+                        filename=filename,
+                        mime_type=mime_type,
+                        language=language,
+                        prompt=prompt,
+                        response_format=response_format,
+                        temperature=temperature,
+                        provider_options=provider_options or {},
+                        timeout=timeout,
+                        metadata=metadata or {},
+                    )
                 )
+            except Exception:
+                record_non_chat_call(
+                    provider=self.provider_name,
+                    model=model or self.config.model or "",
+                    operation="transcribe",
+                    modality="transcription",
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                    status="error",
+                    agent_name=self.name,
+                    meter=self.usage,
+                    run_id=run_id,
+                )
+                raise
+            resolved_model = (
+                response.model
+                if isinstance(response, AudioResponse) and response.model
+                else model or self.config.model
             )
             record_model_facts(
                 provider=self.provider_name,
-                model=(
-                    response.model
-                    if isinstance(response, AudioResponse) and response.model
-                    else model or self.config.model
-                ),
+                model=resolved_model,
                 request_mode="transcription",
+            )
+            units: Dict[str, Any] = {}
+            if isinstance(audio, (bytes, bytearray)):
+                units["input_bytes"] = len(audio)
+            if isinstance(response, AudioResponse) and isinstance(
+                response.metadata, dict
+            ):
+                if "duration_seconds" in response.metadata:
+                    units["duration_seconds"] = response.metadata["duration_seconds"]
+                elif "duration" in response.metadata:
+                    units["duration_seconds"] = response.metadata["duration"]
+            record_non_chat_call(
+                provider=self.provider_name,
+                model=resolved_model or "",
+                operation="transcribe",
+                modality="transcription",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                status="ok",
+                units=units or None,
+                agent_name=self.name,
+                meter=self.usage,
+                run_id=run_id,
             )
             if isinstance(response, AudioResponse):
                 if response.text:
@@ -750,6 +794,7 @@ class Agent:
         if not text or not text.strip():
             raise ValueError("Speech text cannot be empty")
         run_id = str(uuid.uuid4())
+        started = time.perf_counter()
         with self._observation_scope(run_id, "speech"):
             record_content_reference(ContentKind.PROMPT, text)
             speak = getattr(self.provider, "speak", None)
@@ -758,28 +803,63 @@ class Agent:
                     f"Provider '{self.provider_name}' does not support speech "
                     "generation"
                 )
-            response = speak(
-                SpeechRequest(
-                    input=text,
-                    provider=self.provider_name,
-                    model=model,
-                    voice=voice,
-                    response_format=response_format,
-                    speed=speed,
-                    instructions=instructions,
-                    provider_options=provider_options or {},
-                    timeout=timeout,
-                    metadata=metadata or {},
+            from .._metering_runtime import record_non_chat_call
+
+            try:
+                response = speak(
+                    SpeechRequest(
+                        input=text,
+                        provider=self.provider_name,
+                        model=model,
+                        voice=voice,
+                        response_format=response_format,
+                        speed=speed,
+                        instructions=instructions,
+                        provider_options=provider_options or {},
+                        timeout=timeout,
+                        metadata=metadata or {},
+                    )
                 )
+            except Exception:
+                record_non_chat_call(
+                    provider=self.provider_name,
+                    model=model or self.config.model or "",
+                    operation="speak",
+                    modality="speech",
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                    status="error",
+                    units={"characters": len(text)},
+                    agent_name=self.name,
+                    meter=self.usage,
+                    run_id=run_id,
+                )
+                raise
+            resolved_model = (
+                response.model
+                if isinstance(response, AudioResponse) and response.model
+                else model or self.config.model
             )
             record_model_facts(
                 provider=self.provider_name,
-                model=(
-                    response.model
-                    if isinstance(response, AudioResponse) and response.model
-                    else model or self.config.model
-                ),
+                model=resolved_model,
                 request_mode="speech",
+            )
+            output_bytes = (
+                len(response.data)
+                if isinstance(response, AudioResponse) and response.data
+                else (len(response) if isinstance(response, bytes) else 0)
+            )
+            record_non_chat_call(
+                provider=self.provider_name,
+                model=resolved_model or "",
+                operation="speak",
+                modality="speech",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                status="ok",
+                units={"characters": len(text), "output_bytes": output_bytes},
+                agent_name=self.name,
+                meter=self.usage,
+                run_id=run_id,
             )
             if isinstance(response, AudioResponse):
                 if response.data:

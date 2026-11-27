@@ -38,9 +38,11 @@ from ._metering_runtime import (
     ProviderCallScope,
     capture_calls,
     complete_metered_response,
+    get_active_run_capture,
     metered_run,
 )
 from .core.exceptions import (
+    BudgetExceededError,
     HITLConfigurationError,
     InterventionRequired,
     ProviderError,
@@ -51,7 +53,7 @@ from .core.exceptions import (
 from .hitl.policy import requires_approval
 from .hitl.runtime import HITLRuntime
 from .hitl.store import get_hitl_store
-from .metering import UsageMeter
+from .metering import BudgetConfig, UsageMeter, _tracked_budgets
 from .models import (
     ContentPart,
     ModelEvent,
@@ -189,7 +191,7 @@ def call_with_retries(
     while True:
         try:
             return fn()
-        except (InterventionRequired, HITLConfigurationError):
+        except (InterventionRequired, HITLConfigurationError, BudgetExceededError):
             raise
         except Exception as exc:
             error = map_error(exc)
@@ -218,7 +220,7 @@ async def acall_with_retries(
     while True:
         try:
             return await fn()
-        except (InterventionRequired, HITLConfigurationError):
+        except (InterventionRequired, HITLConfigurationError, BudgetExceededError):
             raise
         except Exception as exc:
             error = map_error(exc)
@@ -750,12 +752,14 @@ class ModelRuntime:
         config: Any,
         usage: Optional[UsageMeter] = None,
         agent_name: Optional[str] = None,
+        budget: Optional[BudgetConfig] = None,
     ) -> None:
         self.usage = usage if usage is not None else UsageMeter()
         self.agent_name = agent_name
         self.provider = provider
         self.provider_name = provider_name
         self.config = config
+        self.budget = budget
 
     @property
     def capabilities(self) -> ProviderCapabilities:
@@ -782,8 +786,10 @@ class ModelRuntime:
         max_tool_rounds: Optional[int] = None,
         checkpoint_hook: Optional[Any] = None,
         run_id: Optional[str] = None,
+        budget: Optional[BudgetConfig] = None,
     ) -> ModelResponse:
         """Execute a model request and return a neutral response."""
+        self._set_run_budget(budget)
         request = self._build_request(
             messages=messages,
             tools=tools,
@@ -845,8 +851,10 @@ class ModelRuntime:
         max_tool_rounds: Optional[int] = None,
         checkpoint_hook: Optional[Any] = None,
         run_id: Optional[str] = None,
+        budget: Optional[BudgetConfig] = None,
     ) -> ModelResponse:
         """Execute providers and tools without moving async tools across loops."""
+        self._set_run_budget(budget)
         request = self._build_request(
             messages=messages,
             tools=tools,
@@ -887,8 +895,10 @@ class ModelRuntime:
         max_tool_rounds: Optional[int] = None,
         checkpoint_hook: Optional[Any] = None,
         run_id: Optional[str] = None,
+        budget: Optional[BudgetConfig] = None,
     ) -> Iterator[ModelEvent]:
         """Stream normalized model events."""
+        self._set_run_budget(budget)
         request = self._build_request(
             messages=messages,
             tools=tools,
@@ -962,8 +972,10 @@ class ModelRuntime:
         max_tool_rounds: Optional[int] = None,
         checkpoint_hook: Optional[Any] = None,
         run_id: Optional[str] = None,
+        budget: Optional[BudgetConfig] = None,
     ) -> AsyncIterator[ModelEvent]:
         """Asynchronously stream normalized model events."""
+        self._set_run_budget(budget)
         request = self._build_request(
             messages=messages,
             tools=tools,
@@ -1483,7 +1495,12 @@ class ModelRuntime:
                 checkpoint_hook=checkpoint_hook,
                 run_id=run_id,
             )
-        except (ProviderError, InterventionRequired, HITLConfigurationError):
+        except (
+            ProviderError,
+            InterventionRequired,
+            HITLConfigurationError,
+            BudgetExceededError,
+        ):
             raise
         except Exception as exc:
             raise ProviderError(str(exc)) from exc
@@ -1513,10 +1530,120 @@ class ModelRuntime:
                 checkpoint_hook=checkpoint_hook,
                 run_id=run_id,
             )
-        except (ProviderError, InterventionRequired, HITLConfigurationError):
+        except (
+            ProviderError,
+            InterventionRequired,
+            HITLConfigurationError,
+            BudgetExceededError,
+        ):
             raise
         except Exception as exc:
             raise ProviderError(str(exc)) from exc
+
+    @staticmethod
+    def _set_run_budget(budget: Optional[BudgetConfig]) -> None:
+        if budget is None:
+            return
+        capture = get_active_run_capture()
+        if capture is not None:
+            capture.budget = budget
+
+    @staticmethod
+    def _downgrade_reasoning_level(
+        request: ModelRequest,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Step down request.reasoning one level (xhigh -> ... -> none)."""
+        ladder = ("xhigh", "high", "medium", "low", "none")
+        current = request.reasoning
+        if current is None:
+            return None, None
+        if isinstance(current, ReasoningConfig):
+            effort = current.effort
+            if effort in ladder:
+                idx = ladder.index(effort)
+                next_level = ladder[min(idx + 1, len(ladder) - 1)]
+                if next_level != effort:
+                    request.reasoning = current.model_copy(
+                        update={"effort": next_level}
+                    )
+                    return effort, next_level
+            return effort, effort
+        if isinstance(current, str):
+            lowered = current.strip().lower()
+            if lowered in ladder:
+                idx = ladder.index(lowered)
+                next_level = ladder[min(idx + 1, len(ladder) - 1)]
+                if next_level != lowered:
+                    request.reasoning = next_level
+                    return lowered, next_level
+            return lowered, lowered
+        return None, None
+
+    def _enforce_budgets(self, request: ModelRequest) -> None:
+        """Evaluate run, agent, and tracked-scope budgets before a provider call."""
+        capture = get_active_run_capture()
+        checks: List[Tuple[UsageMeter, BudgetConfig, str]] = []
+        if capture is not None and isinstance(capture.budget, BudgetConfig):
+            checks.append((capture.meter, capture.budget, "run"))
+        if isinstance(self.budget, BudgetConfig):
+            checks.append((self.usage, self.budget, "agent"))
+        for meter, tracked_budget in _tracked_budgets.get():
+            checks.append((meter, tracked_budget, "track"))
+
+        for meter, budget_cfg, scope in checks:
+            violation = budget_cfg.evaluate(meter, scope=scope)
+            if violation is None:
+                continue
+            if violation.policy == "stop":
+                raise BudgetExceededError(
+                    metric=violation.metric,
+                    limit=violation.limit,
+                    actual=violation.actual,
+                    scope=violation.scope,
+                    policy=violation.policy,
+                )
+            if violation.policy == "warn":
+                logger.warning(
+                    "Budget threshold reached (%s scope): %s=%s >= %s",
+                    violation.scope,
+                    violation.metric,
+                    violation.actual,
+                    violation.limit,
+                )
+                if capture is not None:
+                    capture.budget_events.append(
+                        {
+                            "action": "warn",
+                            "scope": violation.scope,
+                            "metric": violation.metric,
+                            "limit": violation.limit,
+                            "actual": violation.actual,
+                        }
+                    )
+            elif violation.policy == "downgrade_reasoning":
+                before, after = self._downgrade_reasoning_level(request)
+                logger.warning(
+                    "Budget threshold reached (%s scope): %s=%s >= %s; "
+                    "downgrading reasoning %s -> %s",
+                    violation.scope,
+                    violation.metric,
+                    violation.actual,
+                    violation.limit,
+                    before,
+                    after,
+                )
+                if capture is not None:
+                    capture.budget_events.append(
+                        {
+                            "action": "downgrade_reasoning",
+                            "scope": violation.scope,
+                            "metric": violation.metric,
+                            "limit": violation.limit,
+                            "actual": violation.actual,
+                            "from_reasoning": before,
+                            "to_reasoning": after,
+                        }
+                    )
 
     def _call_provider(
         self,
@@ -1535,6 +1662,7 @@ class ModelRuntime:
         a retryable ``ProviderError`` is retried up to ``config.retries``
         times; anything else is raised at once.
         """
+        self._enforce_budgets(request)
 
         attempt_number = 0
 
@@ -1549,7 +1677,11 @@ class ModelRuntime:
                     result = fn(*args, **kwargs)
                     call_scope.finish(result)
                     return result
-                except (InterventionRequired, HITLConfigurationError):
+                except (
+                    InterventionRequired,
+                    HITLConfigurationError,
+                    BudgetExceededError,
+                ):
                     raise
                 except Exception as exc:
                     # Map inside the span, so the span records the typed,
@@ -1577,6 +1709,7 @@ class ModelRuntime:
         **kwargs: Any,
     ) -> _T:
         """Async ``_call_provider``: ``fn`` is called afresh for each attempt."""
+        self._enforce_budgets(request)
 
         attempt_number = 0
 
@@ -1594,7 +1727,11 @@ class ModelRuntime:
                 except asyncio.CancelledError:
                     call_scope.finish(status="cancelled")
                     raise
-                except (InterventionRequired, HITLConfigurationError):
+                except (
+                    InterventionRequired,
+                    HITLConfigurationError,
+                    BudgetExceededError,
+                ):
                     raise
                 except Exception as exc:
                     # Map inside the span, so the span records the typed,
@@ -1658,7 +1795,7 @@ class ModelRuntime:
             except asyncio.CancelledError:
                 call_scope.finish(status="cancelled")
                 raise
-            except (InterventionRequired, HITLConfigurationError):
+            except (InterventionRequired, HITLConfigurationError, BudgetExceededError):
                 raise
             except Exception as exc:
                 call_scope.finish(status="error")
@@ -1720,7 +1857,7 @@ class ModelRuntime:
             except asyncio.CancelledError:
                 call_scope.finish(status="cancelled")
                 raise
-            except (InterventionRequired, HITLConfigurationError):
+            except (InterventionRequired, HITLConfigurationError, BudgetExceededError):
                 raise
             except Exception as exc:
                 call_scope.finish(status="error")
