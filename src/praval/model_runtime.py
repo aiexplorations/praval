@@ -368,6 +368,7 @@ def legacy_tool_to_spec(
         description=str(tool.get("description", "") or ""),
         parameters=_tool_parameter_schema(dict(tool.get("parameters") or {})),
         strict=strict or bool(tool.get("strict", False)),
+        parallel_safe=bool(tool.get("parallel_safe", False)),
         requires_approval=bool(tool.get("requires_approval", False)),
         risk_level=str(tool.get("risk_level", "low") or "low"),
         approval_reason=str(tool.get("approval_reason", "") or ""),
@@ -896,10 +897,10 @@ class ModelRuntime:
         )
         if tools:
             with self._span(request) as span:
-                response = self._invoke_with_retries(request, tools=tools)
-                self._validate_final_response(request, response)
                 stream_state = self._new_stream_state()
-                for event in self._response_events(response):
+                for event in self._stream_with_tools(request, tools=tools):
+                    if event.type == "final" and event.response is not None:
+                        self._validate_final_response(request, event.response)
                     self._record_stream_event(event, span, started, stream_state)
                     yield event
                 self._finish_stream_facts(stream_state)
@@ -969,10 +970,10 @@ class ModelRuntime:
                 },
             )
             with self._span(request) as span:
-                response = await self._ainvoke_with_retries(request, tools=tools)
-                self._validate_final_response(request, response)
                 stream_state = self._new_stream_state()
-                for event in self._response_events(response):
+                async for event in self._astream_with_tools(request, tools=tools):
+                    if event.type == "final" and event.response is not None:
+                        self._validate_final_response(request, event.response)
                     self._record_stream_event(event, span, started, stream_state)
                     yield event
                 self._finish_stream_facts(stream_state)
@@ -1805,6 +1806,432 @@ class ModelRuntime:
         provider_call = partial(self._invoke_provider, request, tools=tools)
         return await loop.run_in_executor(None, context.run, provider_call)
 
+    def _can_run_tools_in_parallel(
+        self,
+        round_calls: List[ToolCall],
+        tools: List[Dict[str, Any]],
+    ) -> bool:
+        """Return True iff every call in ``round_calls`` is concurrency-safe."""
+        if len(round_calls) <= 1:
+            return False
+        tool_map: Dict[str, Dict[str, Any]] = {}
+        for tool_def in tools:
+            func = tool_def.get("function")
+            name = str(
+                tool_def.get("name")
+                or (getattr(func, "__name__", "") if callable(func) else "")
+            )
+            if name:
+                tool_map[name] = tool_def
+        for call in round_calls:
+            defn = tool_map.get(call.name)
+            if not defn:
+                return False
+            if not defn.get("parallel_safe", False):
+                return False
+            if defn.get("requires_approval", False):
+                return False
+        return True
+
+    def _execute_round_tools_sync(
+        self,
+        request: ModelRequest,
+        current: ModelResponse,
+        round_calls: List[ToolCall],
+        *,
+        tools: List[Dict[str, Any]],
+        round_index: int,
+        all_calls: List[ToolCall],
+        all_results: List[ToolResult],
+    ) -> List[ToolResult]:
+        if self._can_run_tools_in_parallel(round_calls, tools):
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _run_one(index: int, call: ToolCall) -> ToolResult:
+                return self._execute_runtime_tool_call(
+                    request,
+                    call,
+                    tools=tools,
+                    round_index=round_index,
+                    previous_results=all_results,
+                    continuation_state=self._runtime_continuation_state(
+                        request,
+                        current,
+                        round_index=round_index,
+                        round_calls=round_calls,
+                        current_index=index,
+                        round_results=[],
+                        all_calls=all_calls,
+                        all_results=all_results,
+                    ),
+                )
+
+            with ThreadPoolExecutor(max_workers=min(len(round_calls), 8)) as pool:
+                futures = [
+                    pool.submit(copy_context().run, _run_one, idx, tc)
+                    for idx, tc in enumerate(round_calls)
+                ]
+                return [fut.result() for fut in futures]
+
+        round_results: List[ToolResult] = []
+        for current_index, tool_call in enumerate(round_calls):
+            continuation_state = self._runtime_continuation_state(
+                request,
+                current,
+                round_index=round_index,
+                round_calls=round_calls,
+                current_index=current_index,
+                round_results=round_results,
+                all_calls=all_calls,
+                all_results=all_results,
+            )
+            round_results.append(
+                self._execute_runtime_tool_call(
+                    request,
+                    tool_call,
+                    tools=tools,
+                    round_index=round_index,
+                    previous_results=all_results + round_results,
+                    continuation_state=continuation_state,
+                )
+            )
+        return round_results
+
+    async def _execute_round_tools_async(
+        self,
+        request: ModelRequest,
+        current: ModelResponse,
+        round_calls: List[ToolCall],
+        *,
+        tools: List[Dict[str, Any]],
+        round_index: int,
+        all_calls: List[ToolCall],
+        all_results: List[ToolResult],
+    ) -> List[ToolResult]:
+        if self._can_run_tools_in_parallel(round_calls, tools):
+            coros = [
+                self._execute_runtime_tool_call_async(
+                    request,
+                    tc,
+                    tools=tools,
+                    round_index=round_index,
+                    previous_results=all_results,
+                    continuation_state=self._runtime_continuation_state(
+                        request,
+                        current,
+                        round_index=round_index,
+                        round_calls=round_calls,
+                        current_index=idx,
+                        round_results=[],
+                        all_calls=all_calls,
+                        all_results=all_results,
+                    ),
+                )
+                for idx, tc in enumerate(round_calls)
+            ]
+            return list(await asyncio.gather(*coros))
+
+        round_results: List[ToolResult] = []
+        for current_index, tool_call in enumerate(round_calls):
+            continuation_state = self._runtime_continuation_state(
+                request,
+                current,
+                round_index=round_index,
+                round_calls=round_calls,
+                current_index=current_index,
+                round_results=round_results,
+                all_calls=all_calls,
+                all_results=all_results,
+            )
+            round_results.append(
+                await self._execute_runtime_tool_call_async(
+                    request,
+                    tool_call,
+                    tools=tools,
+                    round_index=round_index,
+                    previous_results=all_results + round_results,
+                    continuation_state=continuation_state,
+                )
+            )
+        return round_results
+
+    def _stream_with_tools(
+        self,
+        request: ModelRequest,
+        *,
+        tools: List[Dict[str, Any]],
+    ) -> Iterator[ModelEvent]:
+        """Run a sync tool loop emitting live events as each round and tool runs."""
+        yield ModelEvent(type="round_start", metadata={"round_index": 0})
+        raw_response = self._call_provider(
+            "invoke", request, self._invoke_provider, request, tools=tools
+        )
+        current = (
+            self._complete_response(raw_response, request)
+            if isinstance(raw_response, ModelResponse)
+            else self._complete_response(
+                ModelResponse(content=str(raw_response or ""), raw=raw_response),
+                request,
+            )
+        )
+        if current.content:
+            yield ModelEvent(
+                type="delta", delta=current.content, metadata={"round_index": 0}
+            )
+        if current.usage is not None:
+            yield ModelEvent(type="usage", usage=current.usage)
+
+        continuation = self._get_concrete_provider_method("continue_with_tool_results")
+        all_calls: List[ToolCall] = []
+        all_results: List[ToolResult] = []
+        if continuation is not None and current.tool_calls:
+            round_limit = self._tool_round_limit(request)
+            for round_index in range(0, round_limit):
+                if not current.tool_calls:
+                    break
+                round_calls = list(current.tool_calls)
+                all_calls.extend(round_calls)
+                if self._can_run_tools_in_parallel(round_calls, tools):
+                    for tc in round_calls:
+                        yield ModelEvent(
+                            type="tool_call",
+                            tool_call=tc,
+                            metadata={"round_index": round_index},
+                        )
+                    round_results = self._execute_round_tools_sync(
+                        request,
+                        current,
+                        round_calls,
+                        tools=tools,
+                        round_index=round_index,
+                        all_calls=all_calls,
+                        all_results=all_results,
+                    )
+                    for tr in round_results:
+                        yield ModelEvent(
+                            type="tool_result",
+                            tool_result=tr,
+                            metadata={"round_index": round_index},
+                        )
+                else:
+                    round_results = []
+                    for current_index, tool_call in enumerate(round_calls):
+                        yield ModelEvent(
+                            type="tool_call",
+                            tool_call=tool_call,
+                            metadata={"round_index": round_index},
+                        )
+                        continuation_state = self._runtime_continuation_state(
+                            request,
+                            current,
+                            round_index=round_index,
+                            round_calls=round_calls,
+                            current_index=current_index,
+                            round_results=round_results,
+                            all_calls=all_calls,
+                            all_results=all_results,
+                        )
+                        tr = self._execute_runtime_tool_call(
+                            request,
+                            tool_call,
+                            tools=tools,
+                            round_index=round_index,
+                            previous_results=all_results + round_results,
+                            continuation_state=continuation_state,
+                        )
+                        round_results.append(tr)
+                        yield ModelEvent(
+                            type="tool_result",
+                            tool_result=tr,
+                            metadata={"round_index": round_index},
+                        )
+                all_results.extend(round_results)
+                yield ModelEvent(
+                    type="round_start", metadata={"round_index": round_index + 1}
+                )
+                continued = self._call_provider(
+                    "continue",
+                    request,
+                    continuation,
+                    request,
+                    current,
+                    round_results,
+                    _round_index=round_index,
+                )
+                current = (
+                    self._complete_response(continued, request)
+                    if isinstance(continued, ModelResponse)
+                    else self._complete_response(
+                        ModelResponse(content=str(continued or ""), raw=continued),
+                        request,
+                    )
+                )
+                if current.content:
+                    yield ModelEvent(
+                        type="delta",
+                        delta=current.content,
+                        metadata={"round_index": round_index + 1},
+                    )
+                if current.usage is not None:
+                    yield ModelEvent(type="usage", usage=current.usage)
+            else:
+                if current.tool_calls:
+                    self._record_limit_reached("tool_rounds", round_limit)
+                    raise ToolRoundLimitError(
+                        f"Provider exceeded maximum tool rounds ({round_limit})",
+                        limit=round_limit,
+                        provider=self.provider_name,
+                        model=request.model,
+                    )
+
+        if all_calls:
+            current.tool_calls = all_calls
+            current.metadata = dict(current.metadata)
+            current.metadata["tool_results"] = [
+                result.model_dump(exclude_none=True) for result in all_results
+            ]
+        yield ModelEvent(type="final", response=current, usage=current.usage)
+
+    async def _astream_with_tools(
+        self,
+        request: ModelRequest,
+        *,
+        tools: List[Dict[str, Any]],
+    ) -> AsyncIterator[ModelEvent]:
+        """Run an async tool loop emitting live events as each round and tool runs."""
+        yield ModelEvent(type="round_start", metadata={"round_index": 0})
+        raw_response = await self._acall_provider(
+            "invoke", request, self._invoke_provider_async, request, tools=tools
+        )
+        current = (
+            self._complete_response(raw_response, request)
+            if isinstance(raw_response, ModelResponse)
+            else self._complete_response(
+                ModelResponse(content=str(raw_response or ""), raw=raw_response),
+                request,
+            )
+        )
+        if current.content:
+            yield ModelEvent(
+                type="delta", delta=current.content, metadata={"round_index": 0}
+            )
+        if current.usage is not None:
+            yield ModelEvent(type="usage", usage=current.usage)
+
+        continuation = self._get_concrete_provider_method(
+            "acontinue_with_tool_results"
+        ) or self._get_concrete_provider_method("continue_with_tool_results")
+        all_calls: List[ToolCall] = []
+        all_results: List[ToolResult] = []
+        if continuation is not None and current.tool_calls:
+            round_limit = self._tool_round_limit(request)
+            for round_index in range(0, round_limit):
+                if not current.tool_calls:
+                    break
+                round_calls = list(current.tool_calls)
+                all_calls.extend(round_calls)
+                if self._can_run_tools_in_parallel(round_calls, tools):
+                    for tc in round_calls:
+                        yield ModelEvent(
+                            type="tool_call",
+                            tool_call=tc,
+                            metadata={"round_index": round_index},
+                        )
+                    round_results = await self._execute_round_tools_async(
+                        request,
+                        current,
+                        round_calls,
+                        tools=tools,
+                        round_index=round_index,
+                        all_calls=all_calls,
+                        all_results=all_results,
+                    )
+                    for tr in round_results:
+                        yield ModelEvent(
+                            type="tool_result",
+                            tool_result=tr,
+                            metadata={"round_index": round_index},
+                        )
+                else:
+                    round_results = []
+                    for current_index, tool_call in enumerate(round_calls):
+                        yield ModelEvent(
+                            type="tool_call",
+                            tool_call=tool_call,
+                            metadata={"round_index": round_index},
+                        )
+                        continuation_state = self._runtime_continuation_state(
+                            request,
+                            current,
+                            round_index=round_index,
+                            round_calls=round_calls,
+                            current_index=current_index,
+                            round_results=round_results,
+                            all_calls=all_calls,
+                            all_results=all_results,
+                        )
+                        tr = await self._execute_runtime_tool_call_async(
+                            request,
+                            tool_call,
+                            tools=tools,
+                            round_index=round_index,
+                            previous_results=all_results + round_results,
+                            continuation_state=continuation_state,
+                        )
+                        round_results.append(tr)
+                        yield ModelEvent(
+                            type="tool_result",
+                            tool_result=tr,
+                            metadata={"round_index": round_index},
+                        )
+                all_results.extend(round_results)
+                yield ModelEvent(
+                    type="round_start", metadata={"round_index": round_index + 1}
+                )
+                continued = await self._acall_provider(
+                    "continue",
+                    request,
+                    self._continue_with_tool_results_async,
+                    continuation,
+                    request,
+                    current,
+                    round_results,
+                    _round_index=round_index,
+                )
+                current = (
+                    self._complete_response(continued, request)
+                    if isinstance(continued, ModelResponse)
+                    else self._complete_response(
+                        ModelResponse(content=str(continued or ""), raw=continued),
+                        request,
+                    )
+                )
+                if current.content:
+                    yield ModelEvent(
+                        type="delta",
+                        delta=current.content,
+                        metadata={"round_index": round_index + 1},
+                    )
+                if current.usage is not None:
+                    yield ModelEvent(type="usage", usage=current.usage)
+            else:
+                if current.tool_calls:
+                    self._record_limit_reached("tool_rounds", round_limit)
+                    raise ToolRoundLimitError(
+                        f"Provider exceeded maximum tool rounds ({round_limit})",
+                        limit=round_limit,
+                        provider=self.provider_name,
+                        model=request.model,
+                    )
+
+        if all_calls:
+            current.tool_calls = all_calls
+            current.metadata = dict(current.metadata)
+            current.metadata["tool_results"] = [
+                result.model_dump(exclude_none=True) for result in all_results
+            ]
+        yield ModelEvent(type="final", response=current, usage=current.usage)
+
     def _orchestrate_tool_calls(
         self,
         request: ModelRequest,
@@ -1828,28 +2255,15 @@ class ModelRuntime:
                 break
             round_calls = list(current.tool_calls)
             all_calls.extend(round_calls)
-            round_results: List[ToolResult] = []
-            for current_index, tool_call in enumerate(round_calls):
-                continuation_state = self._runtime_continuation_state(
-                    request,
-                    current,
-                    round_index=round_index,
-                    round_calls=round_calls,
-                    current_index=current_index,
-                    round_results=round_results,
-                    all_calls=all_calls,
-                    all_results=all_results,
-                )
-                round_results.append(
-                    self._execute_runtime_tool_call(
-                        request,
-                        tool_call,
-                        tools=tools,
-                        round_index=round_index,
-                        previous_results=all_results + round_results,
-                        continuation_state=continuation_state,
-                    )
-                )
+            round_results = self._execute_round_tools_sync(
+                request,
+                current,
+                round_calls,
+                tools=tools,
+                round_index=round_index,
+                all_calls=all_calls,
+                all_results=all_results,
+            )
             all_results.extend(round_results)
             continued = self._call_provider(
                 "continue",
@@ -1909,28 +2323,15 @@ class ModelRuntime:
                 break
             round_calls = list(current.tool_calls)
             all_calls.extend(round_calls)
-            round_results: List[ToolResult] = []
-            for current_index, tool_call in enumerate(round_calls):
-                continuation_state = self._runtime_continuation_state(
-                    request,
-                    current,
-                    round_index=round_index,
-                    round_calls=round_calls,
-                    current_index=current_index,
-                    round_results=round_results,
-                    all_calls=all_calls,
-                    all_results=all_results,
-                )
-                round_results.append(
-                    await self._execute_runtime_tool_call_async(
-                        request,
-                        tool_call,
-                        tools=tools,
-                        round_index=round_index,
-                        previous_results=all_results + round_results,
-                        continuation_state=continuation_state,
-                    )
-                )
+            round_results = await self._execute_round_tools_async(
+                request,
+                current,
+                round_calls,
+                tools=tools,
+                round_index=round_index,
+                all_calls=all_calls,
+                all_results=all_results,
+            )
             all_results.extend(round_results)
             continued = await self._acall_provider(
                 "continue",

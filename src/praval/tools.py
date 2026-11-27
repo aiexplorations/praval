@@ -29,6 +29,7 @@ def tool(
     author: str = "",
     tags: Optional[List[str]] = None,
     requires_approval: bool = False,
+    parallel_safe: bool = False,
     risk_level: str = "low",
     approval_reason: str = "",
 ) -> Callable:
@@ -128,6 +129,7 @@ def tool(
             author=author,
             tags=actual_tags,
             requires_approval=requires_approval,
+            parallel_safe=parallel_safe,
             risk_level=normalized_risk,
             approval_reason=approval_reason or "",
         )

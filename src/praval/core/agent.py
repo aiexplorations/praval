@@ -1125,72 +1125,100 @@ class Agent:
 
         return response
 
-    def tool(self, func: Callable) -> Callable:
+    def tool(
+        self,
+        func: Optional[Callable] = None,
+        *,
+        parallel_safe: bool = False,
+    ) -> Callable:
         """
         Decorator to register a function as a tool for the agent.
 
+        Supports both ``@agent.tool`` and ``@agent.tool(parallel_safe=True)``.
+
         Args:
             func: Function to register as a tool
+            parallel_safe: Whether this tool is safe to run concurrently with
+                other parallel-safe tools within the same model round.
 
         Returns:
-            The original function (unchanged)
+            The registered function (or decorator when called with options)
 
         Raises:
             ValueError: If function lacks proper type hints
         """
-        # Validate function signature
-        sig = inspect.signature(func)
-        for param in sig.parameters.values():
-            if param.annotation == inspect.Parameter.empty:
-                raise ValueError(
-                    "Tool functions must have type hints for all parameters"
-                )
 
-        if sig.return_annotation == inspect.Signature.empty:
-            raise ValueError("Tool functions must have a return type hint")
+        def _register(target: Callable) -> Callable:
+            # Validate function signature
+            sig = inspect.signature(target)
+            for param in sig.parameters.values():
+                if param.annotation == inspect.Parameter.empty:
+                    raise ValueError(
+                        "Tool functions must have type hints for all parameters"
+                    )
 
-        # Register tool on the agent
-        tool_name = func.__name__
-        self.tools[tool_name] = {
-            "function": func,
-            "description": func.__doc__ or "",
-            "parameters": self._extract_parameters(sig),
-            "requires_approval": False,
-            "risk_level": "low",
-            "approval_reason": "",
-        }
+            if sig.return_annotation == inspect.Signature.empty:
+                raise ValueError("Tool functions must have a return type hint")
 
-        # Best-effort: also register in the global tool registry for discovery
-        try:
-            registry = get_tool_registry()
-            existing = registry.get_tool(tool_name)
-            if existing and existing.func is func:
-                return func
-            if existing and existing.func is not func:
-                logger.debug(
-                    "Tool name collision for '%s'; skipping registry registration.",
-                    tool_name,
-                )
-                return func
-
-            metadata = ToolMetadata(
-                tool_name=tool_name,
-                owned_by=self.name,
-                description=func.__doc__ or "",
-                category="general",
-                shared=False,
-                requires_approval=False,
-                risk_level="low",
-                approval_reason="",
+            meta = getattr(target, "_praval_tool_metadata", None)
+            effective_parallel = bool(
+                parallel_safe or getattr(meta, "parallel_safe", False)
             )
-            registry.register_tool(Tool(func, metadata))
-            self._registry_tools[tool_name] = func
-        except ToolError as e:
-            logger.debug("Tool registry registration failed for '%s': %s", tool_name, e)
-        except Exception as e:
-            logger.debug("Unexpected tool registry error for '%s': %s", tool_name, e)
 
-        return func
+            # Register tool on the agent
+            tool_name = getattr(target, "_praval_tool_name", None) or target.__name__
+            self.tools[tool_name] = {
+                "function": target,
+                "description": (
+                    getattr(meta, "description", None) or target.__doc__ or ""
+                ),
+                "parameters": self._extract_parameters(sig),
+                "requires_approval": bool(getattr(meta, "requires_approval", False)),
+                "parallel_safe": effective_parallel,
+                "risk_level": getattr(meta, "risk_level", "low"),
+                "approval_reason": getattr(meta, "approval_reason", ""),
+            }
+
+            # Best-effort: also register in the global tool registry for discovery
+            try:
+                registry = get_tool_registry()
+                existing = registry.get_tool(tool_name)
+                if existing and existing.func is target:
+                    return target
+                if existing and existing.func is not target:
+                    logger.debug(
+                        "Tool name collision for '%s'; skipping registry registration.",
+                        tool_name,
+                    )
+                    return target
+
+                metadata = ToolMetadata(
+                    tool_name=tool_name,
+                    owned_by=self.name,
+                    description=target.__doc__ or "",
+                    category="general",
+                    shared=False,
+                    requires_approval=bool(getattr(meta, "requires_approval", False)),
+                    parallel_safe=effective_parallel,
+                    risk_level=getattr(meta, "risk_level", "low"),
+                    approval_reason=getattr(meta, "approval_reason", ""),
+                )
+                registry.register_tool(Tool(target, metadata))
+                self._registry_tools[tool_name] = target
+            except ToolError as e:
+                logger.debug(
+                    "Tool registry registration failed for '%s': %s", tool_name, e
+                )
+            except Exception as e:
+                logger.debug(
+                    "Unexpected tool registry error for '%s': %s", tool_name, e
+                )
+
+            return target
+
+        if func is not None:
+            return _register(func)
+        return _register
 
     def add_tool_spec(
         self,

@@ -30,6 +30,7 @@ class ToolMetadata:
     parameters: Dict[str, Any] = field(default_factory=dict)
     return_type: str = "Any"
     requires_approval: bool = False
+    parallel_safe: bool = False
     risk_level: str = "low"
     approval_reason: str = ""
 
