@@ -61,6 +61,8 @@ _RUNTIME_OPTION_NAMES: Tuple[str, ...] = (
     "metadata",
     "stream_options",
     "max_tool_rounds",
+    "checkpoint_hook",
+    "run_id",
 )
 # Options applied by the agent itself before the runtime is called.
 _CALL_CONTROL_NAMES: Tuple[str, ...] = (
@@ -817,6 +819,86 @@ class Agent:
             self._commit_answer(response.content, user_turn=user_turn)
             record_content_reference(ContentKind.RESPONSE, response.content)
             return response
+
+    def resume_from_checkpoint(
+        self,
+        checkpoint: Any,
+        *,
+        checkpoint_hook: Any = None,
+        allowed_tool_names: Optional[List[str]] = None,
+    ) -> Any:
+        """Resume a checkpointed tool run without repeating completed tools."""
+        from ..checkpoints import CheckpointHook, RunCheckpoint
+
+        if isinstance(checkpoint, str):
+            if not isinstance(checkpoint_hook, CheckpointHook):
+                raise ValueError(
+                    "Resuming by run_id requires a CheckpointHook store as "
+                    "checkpoint_hook"
+                )
+            loaded = checkpoint_hook.load(checkpoint)
+            if loaded is None:
+                raise ValueError(f"No checkpoint found for run_id '{checkpoint}'")
+            cp = loaded
+        elif isinstance(checkpoint, RunCheckpoint):
+            cp = checkpoint
+        else:
+            raise TypeError(
+                "checkpoint must be a RunCheckpoint instance or a run_id string"
+            )
+
+        if allowed_tool_names is None:
+            tools = list(self.tools.values()) if self.tools else None
+        else:
+            tools = [self.tools[name] for name in allowed_tool_names]
+
+        response = self.runtime.resume_from_checkpoint(
+            cp,
+            tools=tools,
+            checkpoint_hook=checkpoint_hook,
+        )
+        self._commit_answer(response.content)
+        return response
+
+    async def aresume_from_checkpoint(
+        self,
+        checkpoint: Any,
+        *,
+        checkpoint_hook: Any = None,
+        allowed_tool_names: Optional[List[str]] = None,
+    ) -> Any:
+        """Asynchronously resume a checkpointed tool run."""
+        from ..checkpoints import CheckpointHook, RunCheckpoint
+
+        if isinstance(checkpoint, str):
+            if not isinstance(checkpoint_hook, CheckpointHook):
+                raise ValueError(
+                    "Resuming by run_id requires a CheckpointHook store as "
+                    "checkpoint_hook"
+                )
+            loaded = checkpoint_hook.load(checkpoint)
+            if loaded is None:
+                raise ValueError(f"No checkpoint found for run_id '{checkpoint}'")
+            cp = loaded
+        elif isinstance(checkpoint, RunCheckpoint):
+            cp = checkpoint
+        else:
+            raise TypeError(
+                "checkpoint must be a RunCheckpoint instance or a run_id string"
+            )
+
+        if allowed_tool_names is None:
+            tools = list(self.tools.values()) if self.tools else None
+        else:
+            tools = [self.tools[name] for name in allowed_tool_names]
+
+        response = await self.runtime.aresume_from_checkpoint(
+            cp,
+            tools=tools,
+            checkpoint_hook=checkpoint_hook,
+        )
+        self._commit_answer(response.content)
+        return response
 
     def stream(self, message: Any, **kwargs: Any) -> Any:
         """Stream provider-neutral model events.

@@ -13,6 +13,7 @@ import json
 import logging
 import random
 import time
+import uuid
 from contextvars import copy_context
 from functools import partial
 from typing import (
@@ -23,6 +24,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Literal,
     Optional,
     Tuple,
     TypeVar,
@@ -778,6 +780,8 @@ class ModelRuntime:
         stream_options: Optional[Dict[str, Any]] = None,
         stream: bool = False,
         max_tool_rounds: Optional[int] = None,
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
     ) -> ModelResponse:
         """Execute a model request and return a neutral response."""
         request = self._build_request(
@@ -795,7 +799,12 @@ class ModelRuntime:
         )
         with self._span(request):
             self.validate_request(request)
-            response = self._invoke_with_retries(request, tools=tools)
+            response = self._invoke_with_retries(
+                request,
+                tools=tools,
+                checkpoint_hook=checkpoint_hook,
+                run_id=run_id,
+            )
             if not response.provider:
                 response.provider = self.provider_name
             if not response.model:
@@ -834,6 +843,8 @@ class ModelRuntime:
         metadata: Optional[Dict[str, Any]] = None,
         stream_options: Optional[Dict[str, Any]] = None,
         max_tool_rounds: Optional[int] = None,
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
     ) -> ModelResponse:
         """Execute providers and tools without moving async tools across loops."""
         request = self._build_request(
@@ -850,7 +861,12 @@ class ModelRuntime:
         )
         with self._span(request):
             self.validate_request(request)
-            response = await self._ainvoke_with_retries(request, tools=tools)
+            response = await self._ainvoke_with_retries(
+                request,
+                tools=tools,
+                checkpoint_hook=checkpoint_hook,
+                run_id=run_id,
+            )
             self._record_response_facts(response)
             self._validate_final_response(request, response)
             return response
@@ -869,6 +885,8 @@ class ModelRuntime:
         metadata: Optional[Dict[str, Any]] = None,
         stream_options: Optional[Dict[str, Any]] = None,
         max_tool_rounds: Optional[int] = None,
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
     ) -> Iterator[ModelEvent]:
         """Stream normalized model events."""
         request = self._build_request(
@@ -942,6 +960,8 @@ class ModelRuntime:
         metadata: Optional[Dict[str, Any]] = None,
         stream_options: Optional[Dict[str, Any]] = None,
         max_tool_rounds: Optional[int] = None,
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
     ) -> AsyncIterator[ModelEvent]:
         """Asynchronously stream normalized model events."""
         request = self._build_request(
@@ -1444,6 +1464,8 @@ class ModelRuntime:
         request: ModelRequest,
         *,
         tools: Optional[List[Dict[str, Any]]],
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
     ) -> ModelResponse:
         """Send the initial request, then run the tool loop.
 
@@ -1458,6 +1480,8 @@ class ModelRuntime:
                 request,
                 self._complete_response(response, request),
                 tools=tools or [],
+                checkpoint_hook=checkpoint_hook,
+                run_id=run_id,
             )
         except (ProviderError, InterventionRequired, HITLConfigurationError):
             raise
@@ -1469,6 +1493,8 @@ class ModelRuntime:
         request: ModelRequest,
         *,
         tools: Optional[List[Dict[str, Any]]],
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
     ) -> ModelResponse:
         """Async initial request and tool loop with per-request retries."""
         try:
@@ -1484,6 +1510,8 @@ class ModelRuntime:
                 request,
                 response,
                 tools=tools or [],
+                checkpoint_hook=checkpoint_hook,
+                run_id=run_id,
             )
         except (ProviderError, InterventionRequired, HITLConfigurationError):
             raise
@@ -2232,6 +2260,47 @@ class ModelRuntime:
             ]
         yield ModelEvent(type="final", response=current, usage=current.usage)
 
+    def _emit_run_checkpoint(
+        self,
+        checkpoint_hook: Optional[Any],
+        *,
+        run_id: str,
+        stage: Literal["after_tools", "after_round", "completed"],
+        request: ModelRequest,
+        current: ModelResponse,
+        round_index: int,
+        round_calls: List[ToolCall],
+        round_results: List[ToolResult],
+        all_calls: List[ToolCall],
+        all_results: List[ToolResult],
+    ) -> None:
+        if checkpoint_hook is None:
+            return
+        from .checkpoints import RunCheckpoint, emit_checkpoint
+
+        state = self._runtime_continuation_state(
+            request,
+            current,
+            round_index=round_index,
+            round_calls=round_calls,
+            current_index=len(round_calls),
+            round_results=round_results,
+            all_calls=all_calls,
+            all_results=all_results,
+        )
+        emit_checkpoint(
+            checkpoint_hook,
+            RunCheckpoint(
+                run_id=run_id,
+                agent_name=self.agent_name,
+                provider=self.provider_name,
+                model=request.model or "",
+                round_index=round_index,
+                stage=stage,
+                state=state,
+            ),
+        )
+
     def _orchestrate_tool_calls(
         self,
         request: ModelRequest,
@@ -2241,18 +2310,27 @@ class ModelRuntime:
         initial_calls: Optional[List[ToolCall]] = None,
         initial_results: Optional[List[ToolResult]] = None,
         start_round: int = 0,
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
     ) -> ModelResponse:
         continuation = self._get_concrete_provider_method("continue_with_tool_results")
         if continuation is None:
             return response
 
+        effective_run_id = (
+            run_id
+            or str((request.hitl_context or {}).get("run_id") or "")
+            or str(uuid.uuid4())
+        )
         all_calls = list(initial_calls or [])
         all_results = list(initial_results or [])
         current = response
         round_limit = self._tool_round_limit(request)
+        last_round = start_round
         for round_index in range(start_round, round_limit):
             if not current.tool_calls:
                 break
+            last_round = round_index
             round_calls = list(current.tool_calls)
             all_calls.extend(round_calls)
             round_results = self._execute_round_tools_sync(
@@ -2265,6 +2343,18 @@ class ModelRuntime:
                 all_results=all_results,
             )
             all_results.extend(round_results)
+            self._emit_run_checkpoint(
+                checkpoint_hook,
+                run_id=effective_run_id,
+                stage="after_tools",
+                request=request,
+                current=current,
+                round_index=round_index,
+                round_calls=round_calls,
+                round_results=round_results,
+                all_calls=all_calls,
+                all_results=all_results,
+            )
             continued = self._call_provider(
                 "continue",
                 request,
@@ -2281,6 +2371,19 @@ class ModelRuntime:
                     ModelResponse(content=str(continued or ""), raw=continued),
                     request,
                 )
+            if current.tool_calls:
+                self._emit_run_checkpoint(
+                    checkpoint_hook,
+                    run_id=effective_run_id,
+                    stage="after_round",
+                    request=request,
+                    current=current,
+                    round_index=round_index,
+                    round_calls=list(current.tool_calls),
+                    round_results=[],
+                    all_calls=all_calls,
+                    all_results=all_results,
+                )
         else:
             if current.tool_calls:
                 self._record_limit_reached("tool_rounds", round_limit)
@@ -2296,6 +2399,18 @@ class ModelRuntime:
         current.metadata["tool_results"] = [
             result.model_dump(exclude_none=True) for result in all_results
         ]
+        self._emit_run_checkpoint(
+            checkpoint_hook,
+            run_id=effective_run_id,
+            stage="completed",
+            request=request,
+            current=current,
+            round_index=last_round,
+            round_calls=[],
+            round_results=[],
+            all_calls=all_calls,
+            all_results=all_results,
+        )
         return current
 
     async def _orchestrate_tool_calls_async(
@@ -2307,6 +2422,8 @@ class ModelRuntime:
         initial_calls: Optional[List[ToolCall]] = None,
         initial_results: Optional[List[ToolResult]] = None,
         start_round: int = 0,
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
     ) -> ModelResponse:
         continuation = self._get_concrete_provider_method(
             "acontinue_with_tool_results"
@@ -2314,13 +2431,20 @@ class ModelRuntime:
         if continuation is None:
             return response
 
+        effective_run_id = (
+            run_id
+            or str((request.hitl_context or {}).get("run_id") or "")
+            or str(uuid.uuid4())
+        )
         all_calls = list(initial_calls or [])
         all_results = list(initial_results or [])
         current = response
         round_limit = self._tool_round_limit(request)
+        last_round = start_round
         for round_index in range(start_round, round_limit):
             if not current.tool_calls:
                 break
+            last_round = round_index
             round_calls = list(current.tool_calls)
             all_calls.extend(round_calls)
             round_results = await self._execute_round_tools_async(
@@ -2333,6 +2457,18 @@ class ModelRuntime:
                 all_results=all_results,
             )
             all_results.extend(round_results)
+            self._emit_run_checkpoint(
+                checkpoint_hook,
+                run_id=effective_run_id,
+                stage="after_tools",
+                request=request,
+                current=current,
+                round_index=round_index,
+                round_calls=round_calls,
+                round_results=round_results,
+                all_calls=all_calls,
+                all_results=all_results,
+            )
             continued = await self._acall_provider(
                 "continue",
                 request,
@@ -2350,6 +2486,19 @@ class ModelRuntime:
                     ModelResponse(content=str(continued or ""), raw=continued),
                     request,
                 )
+            if current.tool_calls:
+                self._emit_run_checkpoint(
+                    checkpoint_hook,
+                    run_id=effective_run_id,
+                    stage="after_round",
+                    request=request,
+                    current=current,
+                    round_index=round_index,
+                    round_calls=list(current.tool_calls),
+                    round_results=[],
+                    all_calls=all_calls,
+                    all_results=all_results,
+                )
         else:
             if current.tool_calls:
                 self._record_limit_reached("tool_rounds", round_limit)
@@ -2365,7 +2514,162 @@ class ModelRuntime:
         current.metadata["tool_results"] = [
             result.model_dump(exclude_none=True) for result in all_results
         ]
+        self._emit_run_checkpoint(
+            checkpoint_hook,
+            run_id=effective_run_id,
+            stage="completed",
+            request=request,
+            current=current,
+            round_index=last_round,
+            round_calls=[],
+            round_results=[],
+            all_calls=all_calls,
+            all_results=all_results,
+        )
         return current
+
+    @metered_run
+    def resume_from_checkpoint(
+        self,
+        checkpoint: Any,
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        checkpoint_hook: Optional[Any] = None,
+    ) -> ModelResponse:
+        """Resume a checkpointed tool run without repeating completed tools."""
+        state = checkpoint.state
+        available_tools = tools or []
+        request = self._restore_runtime_request(
+            state.get("request"), tools=available_tools, hitl_context=None
+        )
+        current = self._restore_runtime_response(state.get("response"))
+        if checkpoint.stage == "completed":
+            return current
+
+        all_calls = [
+            ToolCall.model_validate(item) for item in state.get("all_calls", [])
+        ]
+        all_results = [
+            ToolResult.model_validate(item) for item in state.get("all_results", [])
+        ]
+        round_results = [
+            ToolResult.model_validate(item) for item in state.get("round_results", [])
+        ]
+        round_index = int(state.get("round", checkpoint.round_index))
+
+        with self._span(request):
+            if checkpoint.stage == "after_tools":
+                continuation = self._get_concrete_provider_method(
+                    "continue_with_tool_results"
+                )
+                if continuation is None:
+                    raise ProviderError(
+                        f"Provider '{self.provider_name}' does not support tool "
+                        "continuation"
+                    )
+                continued = self._call_provider(
+                    "continue",
+                    request,
+                    continuation,
+                    request,
+                    current,
+                    round_results,
+                    _round_index=round_index,
+                )
+                current = (
+                    self._complete_response(continued, request)
+                    if isinstance(continued, ModelResponse)
+                    else self._complete_response(
+                        ModelResponse(content=str(continued or ""), raw=continued),
+                        request,
+                    )
+                )
+
+            final = self._orchestrate_tool_calls(
+                request,
+                current,
+                tools=available_tools,
+                initial_calls=all_calls,
+                initial_results=all_results,
+                start_round=round_index + 1,
+                checkpoint_hook=checkpoint_hook,
+                run_id=checkpoint.run_id,
+            )
+            self._record_response_facts(final)
+            self._validate_final_response(request, final)
+            return final
+
+    @metered_run
+    async def aresume_from_checkpoint(
+        self,
+        checkpoint: Any,
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        checkpoint_hook: Optional[Any] = None,
+    ) -> ModelResponse:
+        """Asynchronously resume a checkpointed tool run."""
+        state = checkpoint.state
+        available_tools = tools or []
+        request = self._restore_runtime_request(
+            state.get("request"), tools=available_tools, hitl_context=None
+        )
+        current = self._restore_runtime_response(state.get("response"))
+        if checkpoint.stage == "completed":
+            return current
+
+        all_calls = [
+            ToolCall.model_validate(item) for item in state.get("all_calls", [])
+        ]
+        all_results = [
+            ToolResult.model_validate(item) for item in state.get("all_results", [])
+        ]
+        round_results = [
+            ToolResult.model_validate(item) for item in state.get("round_results", [])
+        ]
+        round_index = int(state.get("round", checkpoint.round_index))
+
+        with self._span(request):
+            if checkpoint.stage == "after_tools":
+                continuation = self._get_concrete_provider_method(
+                    "acontinue_with_tool_results"
+                ) or self._get_concrete_provider_method("continue_with_tool_results")
+                if continuation is None:
+                    raise ProviderError(
+                        f"Provider '{self.provider_name}' does not support tool "
+                        "continuation"
+                    )
+                continued = await self._acall_provider(
+                    "continue",
+                    request,
+                    self._continue_with_tool_results_async,
+                    continuation,
+                    request,
+                    current,
+                    round_results,
+                    _round_index=round_index,
+                )
+                current = (
+                    self._complete_response(continued, request)
+                    if isinstance(continued, ModelResponse)
+                    else self._complete_response(
+                        ModelResponse(content=str(continued or ""), raw=continued),
+                        request,
+                    )
+                )
+
+            final = await self._orchestrate_tool_calls_async(
+                request,
+                current,
+                tools=available_tools,
+                initial_calls=all_calls,
+                initial_results=all_results,
+                start_round=round_index + 1,
+                checkpoint_hook=checkpoint_hook,
+                run_id=checkpoint.run_id,
+            )
+            self._record_response_facts(final)
+            self._validate_final_response(request, final)
+            return final
 
     async def _continue_with_tool_results_async(
         self,

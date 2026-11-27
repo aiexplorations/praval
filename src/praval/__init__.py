@@ -14,6 +14,12 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 from .app import PravalApp, get_default_app, reset_default_app
+from .checkpoints import (
+    CheckpointHook,
+    InMemoryCheckpointStore,
+    RunCheckpoint,
+    SQLiteCheckpointStore,
+)
 from .composition import (
     AgentSession,
     agent_pipeline,
@@ -305,6 +311,10 @@ __all__ = [
     "TranscriptionRequest",
     "Usage",
     "ModelRuntime",
+    "RunCheckpoint",
+    "CheckpointHook",
+    "InMemoryCheckpointStore",
+    "SQLiteCheckpointStore",
     "EmbeddingRuntime",
     "get_provider_registry",
     "reset_provider_registry",
