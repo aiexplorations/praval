@@ -1557,6 +1557,18 @@ class Agent:
 
         logger.debug(f"Agent {self.name} closed")
 
+    async def aclose(self) -> None:
+        """Asynchronously release provider async clients and close the agent."""
+        provider_aclose = getattr(self.provider, "aclose", None)
+        if callable(provider_aclose):
+            try:
+                awaitable = provider_aclose()
+                if inspect.isawaitable(awaitable):
+                    await awaitable
+            except Exception as e:
+                logger.warning(f"Error async-closing provider for {self.name}: {e}")
+        self.close()
+
     def __enter__(self) -> "Agent":
         """Context manager entry - returns the agent."""
         return self

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Iterator, List, Optional, Set
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Set
+
+import aiohttp
 
 from ..core.exceptions import ProviderError
 from ..model_runtime import (
@@ -71,6 +74,7 @@ class GeminiProvider:
             getattr(config, "base_url", None)
             or "https://generativelanguage.googleapis.com/v1beta"
         )
+        self._async_session: Optional[Any] = None
 
     def generate(
         self,
@@ -758,3 +762,212 @@ class GeminiProvider:
         )
         payload["contents"].append({"role": "user", "parts": function_response_parts})
         return payload
+
+    def _use_native_async(self) -> bool:
+        """Return True when aiohttp should handle async Gemini calls natively."""
+        if type(self).invoke is not GeminiProvider.invoke:
+            return False
+        if getattr(self, "_async_session", None) is not None:
+            return True
+        if "_post_json" in self.__dict__ or "_post_stream" in self.__dict__:
+            return False
+        urlopen_mod = getattr(urllib.request.urlopen, "__module__", "")
+        if urlopen_mod != "urllib.request":
+            return False
+        return True
+
+    def _get_async_session(self) -> Any:
+        if self._async_session is None or getattr(self._async_session, "closed", False):
+            self._async_session = aiohttp.ClientSession()
+        return self._async_session
+
+    async def _apost_json(
+        self,
+        method: str,
+        payload: Dict[str, Any],
+        *,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        session = self._get_async_session()
+        req_timeout = aiohttp.ClientTimeout(
+            total=float(timeout or getattr(self.config, "timeout", None) or 60)
+        )
+        async with session.post(
+            self._method_url(method),
+            json=payload,
+            headers=self._request_headers(),
+            timeout=req_timeout,
+        ) as response:
+            body_text = await response.text()
+            if response.status >= 400:
+                raise ProviderError(
+                    f"Gemini HTTP {response.status}: {self._redact(body_text[:500])}"
+                )
+            return dict(json.loads(body_text))
+
+    async def _apost_stream(
+        self,
+        method: str,
+        payload: Dict[str, Any],
+        *,
+        timeout: Optional[float] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        session = self._get_async_session()
+        req_timeout = aiohttp.ClientTimeout(
+            total=float(timeout or getattr(self.config, "timeout", None) or 60)
+        )
+        async with session.post(
+            self._method_url(method, stream=True),
+            json=payload,
+            headers=self._request_headers(),
+            timeout=req_timeout,
+        ) as response:
+            if response.status >= 400:
+                body_text = await response.text()
+                raise ProviderError(
+                    f"Gemini HTTP {response.status}: {self._redact(body_text[:500])}"
+                )
+            async for raw_line in response.content:
+                line = raw_line.decode("utf-8").strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                yield json.loads(data_str)
+
+    async def ainvoke(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> ModelResponse:
+        """Invoke Gemini natively via aiohttp."""
+        if not self._use_native_async():
+            def _sync_invoke() -> ModelResponse:
+                try:
+                    return self.invoke(request, tools)
+                except TypeError:
+                    return self.invoke(request)
+
+            return await asyncio.to_thread(_sync_invoke)
+        payload = self._build_payload(
+            [message.model_dump(exclude_none=True) for message in request.messages],
+            tools,
+            request=request,
+        )
+        try:
+            data = await self._apost_json(
+                "generateContent",
+                payload,
+                timeout=request.timeout,
+            )
+        except Exception as e:
+            raise self._provider_error(e, "Gemini API error") from e
+
+        function_calls = self._extract_function_calls(
+            data, id_offset=self._content_function_call_count(payload["contents"])
+        )
+        if function_calls:
+            return self._runtime_tool_call_response(data, payload, function_calls)
+        return ModelResponse(
+            content=self._extract_text(data),
+            provider=self.provider_name,
+            model=self._model_name(),
+            raw=data,
+            usage=gemini_usage(data),
+        )
+
+    async def acontinue_with_tool_results(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        tool_results: List[ToolResult],
+    ) -> ModelResponse:
+        """Continue a Gemini tool round natively via aiohttp."""
+        if not self._use_native_async():
+            return await asyncio.to_thread(
+                self.continue_with_tool_results, request, response, tool_results
+            )
+        payload = self._build_payload(
+            [message.model_dump(exclude_none=True) for message in request.messages],
+            None,
+            request=request,
+        )
+        prior_contents = response.metadata.get("gemini_contents")
+        if isinstance(prior_contents, list) and prior_contents:
+            payload["contents"] = copy.deepcopy(prior_contents)
+        payload["contents"].append(
+            {
+                "role": "user",
+                "parts": [
+                    self._function_response_part(result) for result in tool_results
+                ],
+            }
+        )
+        try:
+            data = await self._apost_json(
+                "generateContent",
+                payload,
+                timeout=request.timeout,
+            )
+        except Exception as e:
+            raise self._provider_error(e, "Gemini API error") from e
+
+        function_calls = self._extract_function_calls(
+            data, id_offset=self._content_function_call_count(payload["contents"])
+        )
+        if function_calls:
+            return self._runtime_tool_call_response(data, payload, function_calls)
+        return ModelResponse(
+            content=self._extract_text(data),
+            provider=self.provider_name,
+            model=self._model_name(),
+            raw=data,
+            usage=gemini_usage(data),
+        )
+
+    async def astream(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
+        """Stream Gemini responses natively via aiohttp."""
+        if not self._use_native_async():
+            events = await asyncio.to_thread(lambda: list(self.stream(request)))
+            for event in events:
+                yield event
+            return
+        payload = self._build_payload(
+            [message.model_dump(exclude_none=True) for message in request.messages],
+            None,
+            request=request,
+        )
+        content_parts: List[str] = []
+        usage: Optional[Usage] = None
+        try:
+            async for data in self._apost_stream(
+                "streamGenerateContent",
+                payload,
+                timeout=request.timeout,
+            ):
+                usage = gemini_usage(data) or usage
+                text = self._extract_text(data)
+                if text:
+                    content_parts.append(text)
+                    yield ModelEvent(type="delta", delta=text)
+        except Exception as e:
+            error = self._provider_error(e, "Gemini streaming error")
+            yield ModelEvent(type="error", metadata={"message": error.message})
+            raise error from e
+        response = ModelResponse(
+            content="".join(content_parts),
+            provider=self.provider_name,
+            model=self._model_name(),
+            usage=usage,
+        )
+        if usage is not None:
+            yield ModelEvent(type="usage", usage=usage)
+        yield ModelEvent(type="final", response=response, usage=usage)
+
+    async def aclose(self) -> None:
+        """Close the cached ``aiohttp.ClientSession`` if open."""
+        session = self._async_session
+        self._async_session = None
+        if session is not None and not getattr(session, "closed", False):
+            await session.close()

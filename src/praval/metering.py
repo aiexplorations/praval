@@ -42,7 +42,7 @@ class ModelCall:
     operation: Literal["invoke", "stream", "continue", "resume"]
     round_index: Optional[int]
     attempt: int
-    status: Literal["ok", "error"]
+    status: Literal["ok", "error", "cancelled"]
     usage: Optional[Usage]
     duration_ms: float
     started_at: datetime
@@ -61,6 +61,7 @@ class UsageTotals:
 
     calls: int = 0
     failed_calls: int = 0
+    cancelled_calls: int = 0
     unreported_calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -132,6 +133,7 @@ def _add(totals: UsageTotals, call: ModelCall) -> UsageTotals:
     return UsageTotals(
         calls=totals.calls + 1,
         failed_calls=totals.failed_calls + int(call.status == "error"),
+        cancelled_calls=totals.cancelled_calls + int(call.status == "cancelled"),
         unreported_calls=totals.unreported_calls
         + int(call.status == "ok" and call.usage is None),
         complete=totals.complete and call.status == "ok" and call.usage is not None,

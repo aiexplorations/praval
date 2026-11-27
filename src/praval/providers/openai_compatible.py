@@ -63,6 +63,12 @@ class OpenAICompatibleProvider(OpenAIProvider):
                 client_kwargs["timeout"] = config.timeout
             client_kwargs["max_retries"] = sdk_max_retries(config)
             self.client = openai.OpenAI(**client_kwargs)
+            self._initial_client: Any = self.client
+            async_cls = getattr(openai, "AsyncOpenAI", None)
+            self.async_client: Any = (
+                async_cls(**client_kwargs) if callable(async_cls) else None
+            )
+            self._initial_async_client: Any = self.async_client
             self.base_url = base_url
         except Exception as e:
             redacted_message = _redact_secrets(str(e))

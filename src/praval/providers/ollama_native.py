@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import urllib.error
 import urllib.request
 from collections import OrderedDict
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
+
+import aiohttp
 
 from ..core.exceptions import ProviderError
 from ..models import (
@@ -74,6 +77,62 @@ def _fetch_ollama_native_stream(
     except urllib.error.HTTPError as exc:
         raise ProviderError(f"Ollama native API HTTP {exc.code}: {exc.reason}") from exc
     except (urllib.error.URLError, TimeoutError) as exc:
+        raise ProviderError("Ollama native API could not be reached") from exc
+
+
+async def _afetch_ollama_native(
+    base_url: str,
+    endpoint: str,
+    payload: Any,
+    timeout: float = 30.0,
+) -> Dict[str, Any]:
+    """Fetch asynchronously from Ollama's native /api endpoints via aiohttp."""
+    url = f"{base_url.rstrip('/')}{endpoint}"
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+    try:
+        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+            async with session.post(
+                url,
+                json=payload,
+                headers={"Content-Type": "application/json"},
+            ) as response:
+                if response.status >= 400:
+                    text = await response.text()
+                    raise ProviderError(
+                        f"Ollama native API HTTP {response.status}: {text[:500]}"
+                    )
+                return dict(await response.json())
+    except aiohttp.ClientError as exc:
+        raise ProviderError("Ollama native API could not be reached") from exc
+
+
+async def _afetch_ollama_native_stream(
+    base_url: str,
+    endpoint: str,
+    payload: Any,
+    timeout: float = 30.0,
+) -> AsyncIterator[Dict[str, Any]]:
+    """Stream NDJSON lines asynchronously from Ollama's native /api/chat."""
+    url = f"{base_url.rstrip('/')}{endpoint}"
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+    try:
+        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+            async with session.post(
+                url,
+                json=payload,
+                headers={"Content-Type": "application/json"},
+            ) as response:
+                if response.status >= 400:
+                    text = await response.text()
+                    raise ProviderError(
+                        f"Ollama native API HTTP {response.status}: {text[:500]}"
+                    )
+                async for raw_line in response.content:
+                    line = raw_line.decode("utf-8").strip()
+                    if not line:
+                        continue
+                    yield json.loads(line)
+    except aiohttp.ClientError as exc:
         raise ProviderError("Ollama native API could not be reached") from exc
 
 
@@ -481,6 +540,150 @@ class OllamaNativeProvider(OpenAIProvider):
             },
         )
 
+        if usage:
+            yield ModelEvent(type="usage", usage=usage)
+        yield ModelEvent(type="final", response=final_response, usage=usage)
+
+    def _build_native_chat_payload(
+        self,
+        request: ModelRequest,
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        context_tokens: int = 4096,
+        stream: bool = False,
+    ) -> Dict[str, Any]:
+        messages = [
+            self._format_message_for_ollama_native(message)
+            for message in request.messages
+        ]
+        payload: Dict[str, Any] = {
+            "model": request.model or self._model_name(),
+            "messages": messages,
+            "options": {"num_ctx": context_tokens},
+        }
+        if stream:
+            payload["stream"] = True
+        if request.temperature is not None:
+            payload["options"]["temperature"] = request.temperature
+        max_output = self._get_max_output_tokens(request)
+        if max_output:
+            payload["options"]["num_predict"] = max_output
+        if tools:
+            payload["tools"] = self._format_tools_for_ollama_native(tools)
+        elif request.tools:
+            payload["tools"] = self._format_tool_specs_for_ollama_native(request.tools)
+        if request.response_schema is not None:
+            payload["format"] = self._format_ollama_response_schema(
+                request.response_schema
+            )
+        return payload
+
+    async def ainvoke(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> ModelResponse:
+        """Invoke Ollama native /api/chat asynchronously with ``num_ctx``."""
+        context_tokens = self._get_context_tokens(request)
+        if context_tokens is None:
+            return await super().ainvoke(request, tools=tools)
+        payload = self._build_native_chat_payload(
+            request, tools=tools, context_tokens=context_tokens, stream=False
+        )
+        timeout = float(request.timeout or getattr(self.config, "timeout", None) or 60)
+        data = await _afetch_ollama_native(
+            self._base_url,
+            "/api/chat",
+            payload=payload,
+            timeout=timeout,
+        )
+        return self._ollama_native_response(data, payload)
+
+    async def acontinue_with_tool_results(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        results: List[Any],
+    ) -> ModelResponse:
+        """Continue Ollama native tool round asynchronously, retaining ``num_ctx``."""
+        context_tokens = self._get_context_tokens(request) or response.metadata.get(
+            "ollama_context_tokens"
+        )
+        if context_tokens is None:
+            return await super().acontinue_with_tool_results(request, response, results)
+        return await asyncio.to_thread(
+            self.continue_with_tool_results, request, response, results
+        )
+
+    async def astream(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        """Stream Ollama native /api/chat asynchronously with ``num_ctx``."""
+        context_tokens = self._get_context_tokens(request)
+        if context_tokens is None:
+            async for event in super().astream(request, tools=tools):
+                yield event
+            return
+        payload = self._build_native_chat_payload(
+            request, tools=tools, context_tokens=context_tokens, stream=True
+        )
+        timeout = float(request.timeout or getattr(self.config, "timeout", None) or 60)
+        content_parts: List[str] = []
+        tool_calls: List[Dict[str, Any]] = []
+        usage: Optional[Usage] = None
+        finish_reason: Optional[str] = None
+        last_chunk: Dict[str, Any] = {}
+        async for chunk in _afetch_ollama_native_stream(
+            self._base_url,
+            "/api/chat",
+            payload=payload,
+            timeout=timeout,
+        ):
+            last_chunk = chunk
+            message = chunk.get("message", {})
+            delta = message.get("content", "")
+            if delta:
+                content_parts.append(str(delta))
+                yield ModelEvent(type="delta", delta=str(delta))
+            if chunk.get("done"):
+                finish_reason = chunk.get("done_reason") or "stop"
+                prompt_tokens = chunk.get("prompt_eval_count")
+                eval_tokens = chunk.get("eval_count")
+                if prompt_tokens is not None or eval_tokens is not None:
+                    usage = Usage(
+                        input_tokens=prompt_tokens or 0,
+                        output_tokens=eval_tokens or 0,
+                        total_tokens=(prompt_tokens or 0) + (eval_tokens or 0),
+                    )
+            raw_tool_calls = message.get("tool_calls", [])
+            if raw_tool_calls:
+                tool_calls.extend(raw_tool_calls)
+        final_tool_calls = [
+            ToolCall(
+                id=tc.get("id", ""),
+                name=tc.get("function", {}).get("name", ""),
+                arguments=tc.get("function", {}).get("arguments", {}),
+                raw=tc,
+            )
+            for tc in tool_calls
+        ]
+        final_response = ModelResponse(
+            content="".join(content_parts),
+            provider="ollama-native",
+            model=payload.get("model", "local-model"),
+            tool_calls=final_tool_calls,
+            raw=last_chunk,
+            usage=usage,
+            finish_reason=finish_reason,
+            metadata={
+                "openai_endpoint": "chat.completions",
+                "assistant_tool_calls": tool_calls,
+                "ollama_native": True,
+                "ollama_context_tokens": context_tokens,
+            },
+        )
         if usage:
             yield ModelEvent(type="usage", usage=usage)
         yield ModelEvent(type="final", response=final_response, usage=usage)

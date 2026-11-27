@@ -1562,6 +1562,9 @@ class ModelRuntime:
                     result = await fn(*args, **kwargs)
                     call_scope.finish(result)
                     return result
+                except asyncio.CancelledError:
+                    call_scope.finish(status="cancelled")
+                    raise
                 except (InterventionRequired, HITLConfigurationError):
                     raise
                 except Exception as exc:
@@ -1623,6 +1626,9 @@ class ModelRuntime:
                     yield held_error
                 call_scope.finish()
                 return
+            except asyncio.CancelledError:
+                call_scope.finish(status="cancelled")
+                raise
             except (InterventionRequired, HITLConfigurationError):
                 raise
             except Exception as exc:
@@ -1682,6 +1688,9 @@ class ModelRuntime:
                     yield held_error
                 call_scope.finish()
                 return
+            except asyncio.CancelledError:
+                call_scope.finish(status="cancelled")
+                raise
             except (InterventionRequired, HITLConfigurationError):
                 raise
             except Exception as exc:
@@ -1885,7 +1894,9 @@ class ModelRuntime:
         initial_results: Optional[List[ToolResult]] = None,
         start_round: int = 0,
     ) -> ModelResponse:
-        continuation = self._get_concrete_provider_method("continue_with_tool_results")
+        continuation = self._get_concrete_provider_method(
+            "acontinue_with_tool_results"
+        ) or self._get_concrete_provider_method("continue_with_tool_results")
         if continuation is None:
             return response
 
@@ -2216,7 +2227,9 @@ class ModelRuntime:
                 )
             )
 
-        continuation = self._get_concrete_provider_method("continue_with_tool_results")
+        continuation = self._get_concrete_provider_method(
+            "acontinue_with_tool_results"
+        ) or self._get_concrete_provider_method("continue_with_tool_results")
         if continuation is None:
             raise ProviderError(
                 f"Provider '{self.provider_name}' does not support tool continuation"
