@@ -74,3 +74,21 @@ and points. If a known mismatch is found, initialization raises
 
 Older collections may not contain identity metadata. Treat those as an
 explicit migration decision rather than assuming compatibility.
+
+## Memory Backend Contract and Registry
+
+Persistent memory backends implement the runtime-checkable `MemoryBackend`
+Protocol (`store`, `retrieve`, `search`, `delete`, `delete_where`,
+`clear_agent_memories`, `get_stats`, `health_check`, and `shutdown`). Optional
+capabilities are declared via separate Protocols:
+
+- `SupportsKnowledgeIndexing` (`index_knowledge_files`)
+- `SupportsAccessTracking` (`record_access`, called by `MemoryManager.search_memories`
+  to persist `access_count` and `accessed_at`)
+
+Custom backends can be registered with `register_memory_backend(name, factory)`
+accepting a `MemoryBackendConfig`, and discovered via
+`available_memory_backends()`. `MemoryManager(backend="...")` resolves custom
+names through the registry and raises `ValueError` listing registered backends
+for unknown names. `MemoryManager.shutdown()` shuts down both short-term memory
+and the active persistent backend.
