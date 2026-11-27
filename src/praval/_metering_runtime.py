@@ -251,6 +251,7 @@ class ProviderCallScope:
         self._lock = threading.RLock()
         self._children: List[ProviderCallScope] = []
         self._interrupted = False
+        self._interrupted_status: str = "error"
         self._emitted = False
         self.model = str(request.model or getattr(runtime.config, "model", "") or "")
         # An initial provider failure still belongs to this provider/model,
@@ -265,6 +266,7 @@ class ProviderCallScope:
             self._children.append(child)
             if self.finished:
                 child._interrupted = self._interrupted
+                child._interrupted_status = self._interrupted_status
                 if self._emitted and self.reported == 1:
                     # Cancellation can win before a worker enters its SDK
                     # reporter. The parent's record already owns that request.
@@ -272,17 +274,22 @@ class ProviderCallScope:
 
     def finish(self, result: Any = None, *, status: str = "ok") -> None:
         children: List[ProviderCallScope] = []
+        child_status = "error"
         call: Optional[ModelCall] = None
         with self._lock:
             if self.finished:
                 return
             self.finished = True
-            self._interrupted = self._interrupted or status == "error"
+            if status in {"error", "cancelled"}:
+                self._interrupted = True
+                self._interrupted_status = status
+            child_status = self._interrupted_status
             if self.reported:
                 if self._interrupted:
                     children = [child for child in self._children if not child.finished]
                     for child in children:
                         child._interrupted = True
+                        child._interrupted_status = self._interrupted_status
             else:
                 if isinstance(result, ModelResponse):
                     self.usage = result.usage
@@ -299,7 +306,11 @@ class ProviderCallScope:
                     operation=cast(Any, self.operation),
                     round_index=self.round_index,
                     attempt=self.attempt,
-                    status="error" if self._interrupted else cast(Any, status),
+                    status=(
+                        cast(Any, self._interrupted_status)
+                        if self._interrupted
+                        else cast(Any, status)
+                    ),
                     usage=self.usage,
                     duration_ms=max(0.0, (time.perf_counter() - self.started) * 1000),
                     started_at=self.started_at,
@@ -319,7 +330,7 @@ class ProviderCallScope:
         # Subscribers may execute application code. Do not hold the shared
         # ownership lock while notifying them or completing child reporters.
         for child in children:
-            child.finish(status="error")
+            child.finish(status=child_status)
         if call is not None:
             _emit(call, self.runtime)
 
@@ -328,8 +339,9 @@ class ProviderCallScope:
         token = _provider_scope.set(self)
         try:
             yield
-        except BaseException:
-            self.finish(status="error")
+        except BaseException as exc:
+            status = "cancelled" if type(exc).__name__ == "CancelledError" else "error"
+            self.finish(status=status)
             raise
         finally:
             _provider_scope.reset(token)
@@ -352,8 +364,9 @@ def provider_request() -> Iterator[Optional[ProviderCallScope]]:
     parent.register_request(child)
     try:
         yield child
-    except BaseException:
-        child.finish(status="error")
+    except BaseException as exc:
+        status = "cancelled" if type(exc).__name__ == "CancelledError" else "error"
+        child.finish(status=status)
         raise
     finally:
         child.finish()

@@ -79,7 +79,7 @@ def test_cancelled_worker_has_one_record_after_late_sdk_return(before_report):
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert runtime.usage.totals.calls == 1
-            assert runtime.usage.totals.failed_calls == 1
+            assert runtime.usage.totals.cancelled_calls == 1
             provider.release.set()
             assert await asyncio.to_thread(provider.done.wait, 5)
         return tracked.calls
@@ -90,9 +90,9 @@ def test_cancelled_worker_has_one_record_after_late_sdk_return(before_report):
         provider.release.set()
     assert provider.actual_requests == 1
     assert runtime.usage.totals.calls == tracked.totals.calls == 1
-    assert runtime.usage.totals.failed_calls == 1
+    assert runtime.usage.totals.cancelled_calls == 1
     assert not tracked.totals.complete
-    assert records[0].status == "error"
+    assert records[0].status == "cancelled"
     assert records[0].correlation_id == "cancelled-request"
     assert records[0].agent_name == "cancelled-agent"
 
@@ -122,9 +122,9 @@ def test_cancelled_second_request_preserves_first_request_usage():
     finally:
         provider.release.set()
     assert provider.actual_requests == runtime.usage.totals.calls == 2
-    assert [call.status for call in runtime.usage.calls] == ["ok", "error"]
+    assert [call.status for call in runtime.usage.calls] == ["ok", "cancelled"]
     assert runtime.usage.totals.total_tokens == 5
-    assert runtime.usage.totals.failed_calls == 1
+    assert runtime.usage.totals.cancelled_calls == 1
     assert not runtime.usage.totals.complete
 
 

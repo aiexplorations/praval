@@ -361,7 +361,11 @@ def test_abandoned_native_stream_records_one_incomplete_call(entry):
             await events.aclose()
 
         asyncio.run(abandon())
-    assert runtime.usage.totals.calls == runtime.usage.totals.failed_calls == 1
+    assert (
+        runtime.usage.totals.calls
+        == (runtime.usage.totals.failed_calls + runtime.usage.totals.cancelled_calls)
+        == 1
+    )
     assert not runtime.usage.totals.complete
 
 

@@ -5,6 +5,7 @@ Provides integration with Cohere's chat models through their
 Chat API with support for conversation history.
 """
 
+import asyncio
 import inspect
 import json
 import os
@@ -64,6 +65,10 @@ def _redact_secrets(message: str) -> str:
     return redacted
 
 
+_REAL_COHERE_CLIENT = cohere.Client
+_REAL_ASYNC_COHERE_CLIENT = getattr(cohere, "AsyncClient", None)
+
+
 class CohereProvider:
     """Cohere provider for LLM interactions."""
 
@@ -84,6 +89,12 @@ class CohereProvider:
             if _accepts_keyword(cohere.Client, "max_retries"):
                 client_kwargs["max_retries"] = sdk_max_retries(config)
             self.client = cohere.Client(api_key, **client_kwargs)
+            self._initial_client: Any = self.client
+            async_cls = getattr(cohere, "AsyncClient", None)
+            self.async_client: Any = (
+                async_cls(api_key, **client_kwargs) if callable(async_cls) else None
+            )
+            self._initial_async_client: Any = self.async_client
         except Exception as e:
             raise ProviderError(
                 f"Failed to initialize Cohere client: {self._redact(str(e))}"
@@ -795,3 +806,81 @@ class CohereProvider:
             original_messages=original_messages,
             tool_results=tool_results,
         )
+
+    def _use_native_async(self) -> bool:
+        """Return True when ``async_client`` should handle async calls natively."""
+        if type(self).invoke is not CohereProvider.invoke:
+            return False
+        async_client = getattr(self, "async_client", None)
+        if async_client is None:
+            return False
+        initial_async = getattr(self, "_initial_async_client", None)
+        if async_client is not initial_async:
+            return True
+        initial_client = getattr(self, "_initial_client", self.client)
+        if self.client is not initial_client:
+            return False
+        client_is_real = isinstance(self.client, _REAL_COHERE_CLIENT)
+        async_is_real = _REAL_ASYNC_COHERE_CLIENT is not None and isinstance(
+            async_client, _REAL_ASYNC_COHERE_CLIENT
+        )
+        if not client_is_real and async_is_real:
+            return False
+        return True
+
+    async def ainvoke(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> ModelResponse:
+        """Invoke Cohere natively via ``AsyncClient`` (v1) or thread fallback."""
+        if not self._use_native_async() or self._uses_v2(request):
+
+            def _sync_invoke() -> ModelResponse:
+                try:
+                    return self.invoke(request, tools)
+                except TypeError:
+                    return self.invoke(request)
+
+            return await asyncio.to_thread(_sync_invoke)
+        call_params = self._request_chat_params(request, tools=tools)
+        response = await self.async_client.chat(**call_params)
+        return self._chat_model_response(response, call_params)
+
+    async def acontinue_with_tool_results(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        results: List[ToolResult],
+    ) -> ModelResponse:
+        """Continue a Cohere tool round natively via ``AsyncClient``."""
+        if not self._use_native_async() or self._uses_v2(request):
+            return await asyncio.to_thread(
+                self.continue_with_tool_results, request, response, results
+            )
+        call_params = self._request_chat_params(request)
+        call_params["message"] = ""
+        history = response.metadata.get("cohere_chat_history")
+        if isinstance(history, list) and history:
+            call_params["chat_history"] = list(history)
+        call_params["tool_results"] = [
+            {
+                "call": {
+                    "name": result.name,
+                    "parameters": {},
+                },
+                "outputs": [{"result": result.content}],
+            }
+            for result in results
+        ]
+        next_response = await self.async_client.chat(**call_params)
+        return self._chat_model_response(next_response, call_params)
+
+    async def aclose(self) -> None:
+        """Close the underlying ``AsyncClient`` if present."""
+        async_client = getattr(self, "async_client", None)
+        close_fn = getattr(async_client, "close", None)
+        if callable(close_fn):
+            result = close_fn()
+            if inspect.isawaitable(result):
+                await result

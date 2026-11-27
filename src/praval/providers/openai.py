@@ -5,12 +5,23 @@ Provides integration with OpenAI's Chat Completions API with support
 for conversation history, tool calling, and streaming responses.
 """
 
+import asyncio
+import inspect
 import json
 import os
 import re
 import threading
 from collections import OrderedDict
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import (
+    Any,
+    AsyncIterator,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+)
 
 import openai
 
@@ -59,6 +70,10 @@ def _redact_secrets(message: str) -> str:
         if secret and secret in redacted:
             redacted = redacted.replace(secret, "***")
     return redacted
+
+
+_REAL_OPENAI_CLIENT = openai.OpenAI
+_REAL_ASYNC_OPENAI_CLIENT = getattr(openai, "AsyncOpenAI", None)
 
 
 class OpenAIProvider:
@@ -117,6 +132,12 @@ class OpenAIProvider:
                 client_kwargs["timeout"] = config.timeout
             client_kwargs["max_retries"] = sdk_max_retries(config)
             self.client = openai.OpenAI(**client_kwargs)
+            self._initial_client: Any = self.client
+            async_cls = getattr(openai, "AsyncOpenAI", None)
+            self.async_client: Any = (
+                async_cls(**client_kwargs) if callable(async_cls) else None
+            )
+            self._initial_async_client: Any = self.async_client
         except Exception as e:
             raise ProviderError(
                 f"Failed to initialize OpenAI client: {self._redact(str(e))}"
@@ -1684,3 +1705,245 @@ class OpenAIProvider:
             original_messages=original_messages,
             tool_messages=tool_messages,
         )
+
+    def _use_native_async(self) -> bool:
+        """Return True when ``async_client`` should handle async calls natively."""
+        if type(self).invoke is not OpenAIProvider.invoke:
+            return False
+        async_client = getattr(self, "async_client", None)
+        if async_client is None:
+            return False
+        initial_async = getattr(self, "_initial_async_client", None)
+        if async_client is not initial_async:
+            return True
+        initial_client = getattr(self, "_initial_client", self.client)
+        if self.client is not initial_client:
+            return False
+        client_is_real = isinstance(self.client, _REAL_OPENAI_CLIENT)
+        async_is_real = _REAL_ASYNC_OPENAI_CLIENT is not None and isinstance(
+            async_client, _REAL_ASYNC_OPENAI_CLIENT
+        )
+        if not client_is_real and async_is_real:
+            return False
+        return True
+
+    async def ainvoke(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> ModelResponse:
+        """Execute a non-streaming request natively via ``AsyncOpenAI``."""
+        if not self._use_native_async():
+            def _sync_invoke() -> ModelResponse:
+                try:
+                    return self.invoke(request, tools)
+                except TypeError:
+                    return self.invoke(request)
+
+            return await asyncio.to_thread(_sync_invoke)
+        if self._use_responses_api(request):
+            return await self._ainvoke_responses(request, tools=tools)
+        return await self._ainvoke_chat_completions(request, tools=tools)
+
+    async def _ainvoke_chat_completions(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> ModelResponse:
+        call_params = self._chat_completion_params(request, tools=tools)
+        prepared = self._model_request_params("chat.completions", call_params)
+        response = await self.async_client.chat.completions.create(**prepared)
+        return self._chat_model_response(response, call_params)
+
+    async def _ainvoke_responses(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> ModelResponse:
+        call_params = self._responses_params(request, tools=tools)
+        prepared = self._model_request_params("responses", call_params)
+        response = await self.async_client.responses.create(**prepared)
+        return self._responses_model_response(response, call_params)
+
+    async def acontinue_with_tool_results(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        results: List[ToolResult],
+    ) -> ModelResponse:
+        """Continue a tool-call round natively via ``AsyncOpenAI``."""
+        if not self._use_native_async():
+            return await asyncio.to_thread(
+                self.continue_with_tool_results, request, response, results
+            )
+        if self._use_responses_api(request) or response.metadata.get("response_id"):
+            call_params = self._responses_params(request)
+            response_id = response.metadata.get("response_id")
+            if response_id:
+                call_params["previous_response_id"] = response_id
+            call_params["input"] = [
+                {
+                    "type": "function_call_output",
+                    "call_id": result.call_id,
+                    "output": result.content,
+                }
+                for result in results
+            ]
+            prepared = self._model_request_params("responses", call_params)
+            next_response = await self.async_client.responses.create(**prepared)
+            return self._responses_model_response(next_response, call_params)
+
+        call_params = self._chat_completion_params(request)
+        transcript = response.metadata.get("openai_chat_messages")
+        if isinstance(transcript, list) and transcript:
+            messages = list(transcript)
+        else:
+            messages = list(call_params["messages"])
+            assistant_tool_calls = response.metadata.get("assistant_tool_calls") or []
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": response.content or None,
+                    "tool_calls": assistant_tool_calls,
+                }
+            )
+        for result in results:
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": result.call_id,
+                    "content": result.content,
+                }
+            )
+        call_params["messages"] = messages
+        prepared = self._model_request_params("chat.completions", call_params)
+        next_response = await self.async_client.chat.completions.create(**prepared)
+        return self._chat_model_response(next_response, call_params)
+
+    async def astream(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        """Stream normalized ``ModelEvent``s natively via ``AsyncOpenAI``."""
+        if not self._use_native_async():
+            events = await asyncio.to_thread(
+                lambda: list(self.stream(request, tools=tools))
+            )
+            for event in events:
+                yield event
+            return
+        if self._use_responses_api(request):
+            async for event in self._astream_responses(request, tools=tools):
+                yield event
+            return
+        async for event in self._astream_chat_completions(request, tools=tools):
+            yield event
+
+    async def _astream_chat_completions(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        call_params = self._chat_completion_params(request, tools=tools)
+        call_params["stream"] = True
+        if request.stream_options:
+            call_params["stream_options"] = dict(request.stream_options)
+        else:
+            call_params.setdefault("stream_options", {"include_usage": True})
+        prepared = self._model_request_params("chat.completions", call_params)
+        content_parts: List[str] = []
+        usage: Optional[Usage] = None
+        stream = await self.async_client.chat.completions.create(**prepared)
+        try:
+            async for chunk in stream:
+                chunk_usage = self._extract_usage(chunk)
+                if chunk_usage is not None:
+                    usage = chunk_usage
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                text = getattr(delta, "content", None) if delta is not None else None
+                if text:
+                    content_parts.append(str(text))
+                    yield ModelEvent(type="delta", delta=str(text))
+        finally:
+            close_fn = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+            if callable(close_fn):
+                closed = close_fn()
+                if inspect.isawaitable(closed):
+                    await closed
+
+        final_response = ModelResponse(
+            content="".join(content_parts),
+            provider=self.provider_name,
+            model=call_params["model"],
+            usage=usage,
+        )
+        if usage is not None:
+            yield ModelEvent(type="usage", usage=usage)
+        yield ModelEvent(type="final", response=final_response, usage=usage)
+
+    async def _astream_responses(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        call_params = self._responses_params(request, tools=tools)
+        call_params["stream"] = True
+        prepared = self._model_request_params("responses", call_params)
+        content_parts: List[str] = []
+        usage: Optional[Usage] = None
+        final_response: Optional[ModelResponse] = None
+        stream = await self.async_client.responses.create(**prepared)
+        try:
+            async for event in stream:
+                event_type = str(self._event_value(event, "type", "") or "")
+                if event_type in {
+                    "response.output_text.delta",
+                    "output_text.delta",
+                }:
+                    delta = self._event_value(event, "delta", "")
+                    if delta:
+                        content_parts.append(str(delta))
+                        yield ModelEvent(type="delta", delta=str(delta))
+                elif event_type in {"response.completed", "response.done"}:
+                    raw_response = self._event_value(event, "response", event)
+                    usage = self._extract_usage(raw_response) or usage
+                    final_response = ModelResponse(
+                        content=self._extract_responses_text(raw_response)
+                        or "".join(content_parts),
+                        provider=self.provider_name,
+                        model=call_params["model"],
+                        raw=raw_response,
+                        usage=usage,
+                    )
+        finally:
+            close_fn = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+            if callable(close_fn):
+                closed = close_fn()
+                if inspect.isawaitable(closed):
+                    await closed
+
+        if final_response is None:
+            final_response = ModelResponse(
+                content="".join(content_parts),
+                provider=self.provider_name,
+                model=call_params["model"],
+                usage=usage,
+            )
+        if final_response.usage is not None:
+            yield ModelEvent(type="usage", usage=final_response.usage)
+        yield ModelEvent(
+            type="final", response=final_response, usage=final_response.usage
+        )
+
+    async def aclose(self) -> None:
+        """Close the underlying ``AsyncOpenAI`` client if present."""
+        async_client = getattr(self, "async_client", None)
+        close_fn = getattr(async_client, "close", None)
+        if callable(close_fn):
+            result = close_fn()
+            if inspect.isawaitable(result):
+                await result

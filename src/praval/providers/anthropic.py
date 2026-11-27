@@ -5,9 +5,11 @@ Provides integration with Anthropic's Claude models through the
 Messages API with support for conversation history and system messages.
 """
 
+import asyncio
+import inspect
 import os
 import re
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
 import anthropic
 
@@ -53,6 +55,10 @@ def _redact_secrets(message: str) -> str:
     return redacted
 
 
+_REAL_ANTHROPIC_CLIENT = anthropic.Anthropic
+_REAL_ASYNC_ANTHROPIC_CLIENT = getattr(anthropic, "AsyncAnthropic", None)
+
+
 class AnthropicProvider:
     """Anthropic provider for LLM interactions."""
 
@@ -87,6 +93,12 @@ class AnthropicProvider:
                 client_kwargs["timeout"] = config.timeout
             client_kwargs["max_retries"] = sdk_max_retries(config)
             self.client = anthropic.Anthropic(**client_kwargs)
+            self._initial_client: Any = self.client
+            async_cls = getattr(anthropic, "AsyncAnthropic", None)
+            self.async_client: Any = (
+                async_cls(**client_kwargs) if callable(async_cls) else None
+            )
+            self._initial_async_client: Any = self.async_client
         except Exception as e:
             raise ProviderError(
                 f"Failed to initialize Anthropic client: {self._redact(str(e))}"
@@ -903,3 +915,142 @@ class AnthropicProvider:
             tool_results=tool_results,
             system_message=system_message,
         )
+
+    def _use_native_async(self) -> bool:
+        """Return True when ``async_client`` should handle async calls natively."""
+        if type(self).invoke is not AnthropicProvider.invoke:
+            return False
+        async_client = getattr(self, "async_client", None)
+        if async_client is None:
+            return False
+        initial_async = getattr(self, "_initial_async_client", None)
+        if async_client is not initial_async:
+            return True
+        initial_client = getattr(self, "_initial_client", self.client)
+        if self.client is not initial_client:
+            return False
+        client_is_real = isinstance(self.client, _REAL_ANTHROPIC_CLIENT)
+        async_is_real = _REAL_ASYNC_ANTHROPIC_CLIENT is not None and isinstance(
+            async_client, _REAL_ASYNC_ANTHROPIC_CLIENT
+        )
+        if not client_is_real and async_is_real:
+            return False
+        return True
+
+    async def ainvoke(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> ModelResponse:
+        """Invoke Anthropic natively via ``AsyncAnthropic``."""
+        if not self._use_native_async():
+            def _sync_invoke() -> ModelResponse:
+                try:
+                    return self.invoke(request, tools)
+                except TypeError:
+                    return self.invoke(request)
+
+            return await asyncio.to_thread(_sync_invoke)
+        call_params = self._messages_params(request, tools=tools)
+        response = await self.async_client.messages.create(**call_params)
+        return self._messages_model_response(response, call_params)
+
+    async def acontinue_with_tool_results(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        results: List[ToolResult],
+    ) -> ModelResponse:
+        """Continue an Anthropic tool round natively via ``AsyncAnthropic``."""
+        if not self._use_native_async():
+            return await asyncio.to_thread(
+                self.continue_with_tool_results, request, response, results
+            )
+        call_params = self._messages_params(request)
+        transcript = response.metadata.get("anthropic_messages")
+        if isinstance(transcript, list) and transcript:
+            messages = list(transcript)
+        else:
+            messages = list(call_params["messages"])
+            assistant_blocks = response.metadata.get("assistant_blocks") or []
+            messages.append({"role": "assistant", "content": assistant_blocks})
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": result.call_id,
+                        "content": result.content,
+                        "is_error": result.is_error,
+                    }
+                    for result in results
+                ],
+            }
+        )
+        call_params["messages"] = messages
+        next_response = await self.async_client.messages.create(**call_params)
+        return self._messages_model_response(next_response, call_params)
+
+    async def astream(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        """Stream Anthropic messages natively via ``AsyncAnthropic``."""
+        if not self._use_native_async():
+            events = await asyncio.to_thread(
+                lambda: list(self.stream(request, tools=tools))
+            )
+            for event in events:
+                yield event
+            return
+        call_params = self._messages_params(request, tools=tools)
+        stream_factory = getattr(self.async_client.messages, "stream", None)
+        content_parts: List[str] = []
+        final_message: Any = None
+        if callable(stream_factory):
+            async with stream_factory(**call_params) as stream:
+                async for text in stream.text_stream:
+                    if text:
+                        content_parts.append(str(text))
+                        yield ModelEvent(type="delta", delta=str(text))
+                get_final = getattr(stream, "get_final_message", None)
+                if callable(get_final):
+                    final_message = await get_final()
+        else:
+            call_params["stream"] = True
+            stream = await self.async_client.messages.create(**call_params)
+            async for event in stream:
+                delta = getattr(event, "delta", None)
+                text = getattr(delta, "text", None) if delta is not None else None
+                if text:
+                    content_parts.append(str(text))
+                    yield ModelEvent(type="delta", delta=str(text))
+        usage = (
+            self._extract_usage(final_message) if final_message is not None else None
+        )
+        final_response = ModelResponse(
+            content=(
+                self._extract_text(final_message)
+                if final_message is not None
+                else "".join(content_parts)
+            )
+            or "".join(content_parts),
+            provider=self.provider_name,
+            model=call_params["model"],
+            raw=final_message,
+            usage=usage,
+        )
+        if usage is not None:
+            yield ModelEvent(type="usage", usage=usage)
+        yield ModelEvent(type="final", response=final_response, usage=usage)
+
+    async def aclose(self) -> None:
+        """Close the underlying ``AsyncAnthropic`` client if present."""
+        async_client = getattr(self, "async_client", None)
+        close_fn = getattr(async_client, "close", None)
+        if callable(close_fn):
+            result = close_fn()
+            if inspect.isawaitable(result):
+                await result
