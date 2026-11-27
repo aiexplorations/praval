@@ -980,6 +980,72 @@ class Agent:
         self._commit_answer(response.content)
         return response
 
+    def pursue(
+        self,
+        task: str,
+        *,
+        check: Any,
+        max_attempts: int = 3,
+        feedback: Any = None,
+        history: Any = "isolated",
+        commit: Any = "none",
+        budget: Any = None,
+        timeout: Optional[float] = None,
+        stop_on_repeat: bool = True,
+        on_exhausted: Any = "return_last",
+        **call_options: Any,
+    ) -> Any:
+        """Run an experimental objective loop with a programmer-defined check."""
+        from ..pursue import run_pursue
+
+        return run_pursue(
+            self,
+            task,
+            check=check,
+            max_attempts=max_attempts,
+            feedback=feedback,
+            history=history,
+            commit=commit,
+            budget=budget,
+            timeout=timeout,
+            stop_on_repeat=stop_on_repeat,
+            on_exhausted=on_exhausted,
+            **call_options,
+        )
+
+    async def apursue(
+        self,
+        task: str,
+        *,
+        check: Any,
+        max_attempts: int = 3,
+        feedback: Any = None,
+        history: Any = "isolated",
+        commit: Any = "none",
+        budget: Any = None,
+        timeout: Optional[float] = None,
+        stop_on_repeat: bool = True,
+        on_exhausted: Any = "return_last",
+        **call_options: Any,
+    ) -> Any:
+        """Asynchronously run an experimental objective loop with a check."""
+        from ..pursue import arun_pursue
+
+        return await arun_pursue(
+            self,
+            task,
+            check=check,
+            max_attempts=max_attempts,
+            feedback=feedback,
+            history=history,
+            commit=commit,
+            budget=budget,
+            timeout=timeout,
+            stop_on_repeat=stop_on_repeat,
+            on_exhausted=on_exhausted,
+            **call_options,
+        )
+
     def stream(self, message: Any, **kwargs: Any) -> Any:
         """Stream provider-neutral model events.
 

@@ -372,7 +372,36 @@ name = "praval.metering"
 documentation = "guide/usage-metering"
 exports = ["ModelCall", "UsageMeter", "UsageTotals", "Price", "PriceTable", "CostEstimate", "BudgetConfig", "BudgetViolation", "BudgetExceededError", "correlation"]
 
+[[surfaces]]
+name = "pursue"
+stability = "experimental"
+documentation = "guide/pursue"
+exports = [
+  "pursue",
+  "apursue",
+]
+
 [[submodules]]
 name = "praval.decide"
 documentation = "guide/decisions"
 exports = ["Noul", "Choice", "Score", "DecisionResult", "DecisionProvider", "JevDecisionAdapter", "DecisionRuntime"]
+
+[[submodules]]
+name = "praval.pursue"
+documentation = "guide/pursue"
+exports = [
+  "CheckResult",
+  "AttemptContext",
+  "PursueAttempt",
+  "PursueResult",
+  "Check",
+  "FeedbackPolicy",
+  "DefaultFeedback",
+  "PursueCheckError",
+  "PursuitFailedError",
+  "regex_check",
+  "json_schema_check",
+  "function_check",
+  "agent_check",
+  "decide_check",
+]
