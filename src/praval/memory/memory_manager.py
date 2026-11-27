@@ -10,10 +10,17 @@ This coordinates:
 
 import logging
 import os
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from ..models.observation import ContentKind
 from ..runtime_observation import record_content_reference, trace_operation
+from .backend import (
+    MemoryBackendConfig,
+    SupportsAccessTracking,
+    SupportsKnowledgeIndexing,
+    create_memory_backend,
+)
 from .embedded_store import EmbeddedVectorStore
 from .episodic_memory import EpisodicMemory
 from .long_term_memory import LongTermMemory
@@ -86,8 +93,20 @@ class MemoryManager:
             self.knowledge_base_path = os.getenv("PRAVAL_KNOWLEDGE_BASE")
 
         # Initialize memory subsystems based on backend preference
-        self.long_term_memory = None
-        self.embedded_store = None
+        self.long_term_memory: Any = None
+        self.embedded_store: Any = None
+        self.persistent_store: Any = None
+
+        backend_config = MemoryBackendConfig(
+            storage_path=storage_path,
+            collection_name=collection_name,
+            qdrant_url=qdrant_url,
+            embedding_provider=embedding_provider,
+            embedding_model=embedding_model,
+            embedding_dimensions=embedding_dimensions,
+            embedding_provider_options=self.embedding_provider_options,
+            embedding_runtime=embedding_runtime,
+        )
 
         if backend in ["auto", "chromadb", "embedded"]:
             try:
@@ -102,6 +121,7 @@ class MemoryManager:
                     embedding_runtime=embedding_runtime,
                     enable_collection_separation=True,
                 )
+                self.persistent_store = self.embedded_store
                 self.backend = "chromadb"
                 logger.info("Embedded ChromaDB memory initialized successfully")
             except ImportError as e:
@@ -127,12 +147,16 @@ class MemoryManager:
                     embedding_provider_options=self.embedding_provider_options,
                     embedding_runtime=embedding_runtime,
                 )
+                self.persistent_store = self.long_term_memory
                 self.backend = "qdrant"
                 logger.info("Qdrant long-term memory initialized successfully")
             except Exception as e:
                 logger.error(f"Failed to initialize Qdrant memory: {e}")
                 if backend != "auto":
                     raise
+        elif backend not in ["auto", "chromadb", "embedded", "qdrant", "memory"]:
+            self.persistent_store = create_memory_backend(backend, backend_config)
+            self.backend = getattr(self.persistent_store, "name", backend)
 
         self.short_term_memory = ShortTermMemory(
             max_entries=short_term_max_entries,
@@ -140,7 +164,9 @@ class MemoryManager:
         )
 
         # Initialize specialized memory managers
-        vector_store = self.embedded_store or self.long_term_memory
+        vector_store = (
+            self.persistent_store or self.embedded_store or self.long_term_memory
+        )
         if vector_store:
             self.episodic_memory = EpisodicMemory(
                 long_term_memory=vector_store, short_term_memory=self.short_term_memory
@@ -206,7 +232,9 @@ class MemoryManager:
             store_long_term = self._should_store_long_term(memory)
 
         # Store in persistent storage (embedded or qdrant)
-        vector_store = self.embedded_store or self.long_term_memory
+        vector_store = (
+            self.persistent_store or self.embedded_store or self.long_term_memory
+        )
         if store_long_term and vector_store:
             try:
                 vector_store.store(memory)
@@ -238,7 +266,9 @@ class MemoryManager:
         memory = self.short_term_memory.retrieve(memory_id)
 
         # Fallback to persistent storage
-        vector_store = self.embedded_store or self.long_term_memory
+        vector_store = (
+            self.persistent_store or self.embedded_store or self.long_term_memory
+        )
         if memory is None and vector_store:
             memory = vector_store.retrieve(memory_id)
 
@@ -269,11 +299,25 @@ class MemoryManager:
         results.append(("short_term", st_results))
 
         # Search persistent memory if available
-        vector_store = self.embedded_store or self.long_term_memory
+        vector_store = (
+            self.persistent_store or self.embedded_store or self.long_term_memory
+        )
         if vector_store:
             try:
                 persistent_results = vector_store.search(query)
                 results.append(("persistent", persistent_results))
+                if persistent_results.entries and isinstance(
+                    vector_store, SupportsAccessTracking
+                ):
+                    try:
+                        vector_store.record_access(
+                            [entry.id for entry in persistent_results.entries],
+                            datetime.now(timezone.utc),
+                        )
+                    except Exception as access_err:
+                        logger.warning(
+                            f"Failed to record persistent memory access: {access_err}"
+                        )
             except Exception as e:
                 logger.error(f"Persistent memory search failed: {e}")
                 persistent_results = MemorySearchResult(
@@ -428,7 +472,9 @@ class MemoryManager:
         self.short_term_memory.clear_agent_memories(agent_id)
 
         # Clear persistent memory
-        vector_store = self.embedded_store or self.long_term_memory
+        vector_store = (
+            self.persistent_store or self.embedded_store or self.long_term_memory
+        )
         if vector_store:
             try:
                 vector_store.clear_agent_memories(agent_id)
@@ -447,7 +493,9 @@ class MemoryManager:
         }
 
         # Add backend-specific stats
-        vector_store = self.embedded_store or self.long_term_memory
+        vector_store = (
+            self.persistent_store or self.embedded_store or self.long_term_memory
+        )
         if vector_store:
             try:
                 persistent_stats = vector_store.get_stats()
@@ -484,7 +532,9 @@ class MemoryManager:
             "semantic_memory": False,
         }
 
-        vector_store = self.embedded_store or self.long_term_memory
+        vector_store = (
+            self.persistent_store or self.embedded_store or self.long_term_memory
+        )
         if vector_store:
             health["persistent_memory"] = vector_store.health_check()
             health["episodic_memory"] = health[
@@ -507,11 +557,14 @@ class MemoryManager:
                 - available: Whether the backend is operational
                 - details: Backend-specific information
         """
+        store = self.persistent_store or self.embedded_store or self.long_term_memory
+        is_persistent = bool(
+            store is not None
+            and getattr(store, "persistent", self.backend in ["chromadb", "qdrant"])
+        )
         result = {
             "name": self.backend,
-            "type": (
-                "persistent" if self.backend in ["chromadb", "qdrant"] else "in_memory"
-            ),
+            "type": "persistent" if is_persistent else "in_memory",
             "available": True,
             "details": {},
         }
@@ -527,6 +580,12 @@ class MemoryManager:
                 "qdrant_url": self.qdrant_url,
                 "collection_name": self.collection_name,
                 "provider": "qdrant",
+            }
+        elif self.persistent_store is not None:
+            result["details"] = {
+                "storage_path": self.storage_path,
+                "collection_name": self.collection_name,
+                "provider": self.backend,
             }
         else:
             result["details"] = {
@@ -604,8 +663,12 @@ class MemoryManager:
             return
 
         try:
-            vector_store = self.embedded_store or self.long_term_memory
-            if hasattr(vector_store, "index_knowledge_files"):
+            vector_store = (
+                self.persistent_store or self.embedded_store or self.long_term_memory
+            )
+            if isinstance(vector_store, SupportsKnowledgeIndexing) or callable(
+                getattr(vector_store, "index_knowledge_files", None)
+            ):
                 indexed_count = vector_store.index_knowledge_files(
                     kb_path, self.agent_id
                 )
@@ -649,7 +712,12 @@ class MemoryManager:
         """Shutdown all memory systems"""
         self.short_term_memory.shutdown()
 
-        # No explicit shutdown needed for ChromaDB (files are auto-saved)
-        # Qdrant connections will be closed automatically
+        store = self.persistent_store or self.embedded_store or self.long_term_memory
+        shutdown_fn = getattr(store, "shutdown", None)
+        if callable(shutdown_fn):
+            try:
+                shutdown_fn()
+            except Exception as e:
+                logger.warning(f"Error shutting down persistent memory backend: {e}")
 
         logger.info("Memory manager shutdown complete")

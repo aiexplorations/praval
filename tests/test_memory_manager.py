@@ -605,22 +605,9 @@ class TestMemoryManagerErrorHandling:
     """Test error handling in MemoryManager."""
 
     def test_initialization_with_invalid_backend(self):
-        """Test that invalid backend falls back gracefully."""
-        # Invalid backend should be treated as "memory" mode
-        with patch("praval.memory.memory_manager.ShortTermMemory") as mock_short_term:
-            mock_short_term_instance = Mock()
-            mock_short_term.return_value = mock_short_term_instance
-
-            manager = MemoryManager(
-                agent_id="invalid_backend_test", backend="invalid_backend"
-            )
-
-            # Should fallback to memory-only mode
-            assert manager.backend == "memory"  # Falls back to memory mode
-            assert manager.embedded_store is None
-            assert manager.long_term_memory is None
-            assert manager.episodic_memory is None
-            assert manager.semantic_memory is None
+        """Test that an unknown backend raises ValueError listing registered names."""
+        with pytest.raises(ValueError, match="chromadb"):
+            MemoryManager(agent_id="invalid_backend_test", backend="invalid_backend")
 
     def test_store_memory_error_handling(self):
         """Test error handling in memory storage."""

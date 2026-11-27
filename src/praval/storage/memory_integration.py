@@ -124,13 +124,16 @@ class MemoryStorageAdapter:
         """
         try:
             # Try short-term memory first
-            memory_entry = self.memory_manager.short_term_memory.get(memory_id)
+            memory_entry = self.memory_manager.short_term_memory.retrieve(memory_id)
 
-            if not memory_entry and self.memory_manager.long_term_memory:
-                # Try long-term memory
-                memory_entry = await self.memory_manager.long_term_memory.get_memory(
-                    memory_id
+            if not memory_entry:
+                persistent_store = (
+                    getattr(self.memory_manager, "persistent_store", None)
+                    or self.memory_manager.embedded_store
+                    or self.memory_manager.long_term_memory
                 )
+                if persistent_store is not None:
+                    memory_entry = persistent_store.retrieve(memory_id)
 
             if memory_entry:
                 data = {

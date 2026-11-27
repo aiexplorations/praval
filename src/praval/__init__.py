@@ -99,6 +99,12 @@ ToolMetadata: Any = None
 get_tool_registry: Any = None
 reset_tool_registry: Any = None
 
+MemoryBackend: Any = None
+MemoryBackendConfig: Any = None
+SupportsKnowledgeIndexing: Any = None
+SupportsAccessTracking: Any = None
+register_memory_backend: Any = None
+available_memory_backends: Any = None
 MemoryManager: Any = None
 MemoryType: Any = None
 MemoryEntry: Any = None
@@ -159,11 +165,28 @@ except ImportError:
 
 # Memory system imports (optional - graceful fallback if dependencies missing)
 try:
-    from .memory import MemoryEntry, MemoryManager, MemoryQuery, MemoryType
+    from .memory import (
+        MemoryBackend,
+        MemoryBackendConfig,
+        MemoryEntry,
+        MemoryManager,
+        MemoryQuery,
+        MemoryType,
+        SupportsAccessTracking,
+        SupportsKnowledgeIndexing,
+        available_memory_backends,
+        register_memory_backend,
+    )
 
     MEMORY_AVAILABLE = True
 except ImportError:
     MEMORY_AVAILABLE = False
+    MemoryBackend = None
+    MemoryBackendConfig = None
+    SupportsKnowledgeIndexing = None
+    SupportsAccessTracking = None
+    register_memory_backend = None
+    available_memory_backends = None
     MemoryManager = None
     MemoryType = None
     MemoryEntry = None
@@ -304,6 +327,12 @@ __all__ = [
     "reset_tool_registry",
     "TOOLS_AVAILABLE",
     # Memory system (if available)
+    "MemoryBackend",
+    "MemoryBackendConfig",
+    "SupportsKnowledgeIndexing",
+    "SupportsAccessTracking",
+    "register_memory_backend",
+    "available_memory_backends",
     "MemoryManager",
     "MemoryType",
     "MemoryEntry",
