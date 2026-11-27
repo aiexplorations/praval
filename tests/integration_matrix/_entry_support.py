@@ -218,7 +218,17 @@ def run_entry(
     assert events[0].type == "start"
     finals = [event for event in events if event.type == "final"]
     assert len(finals) == 1 and events[-1].type == "final"
-    assert "".join(event.delta for event in events if event.type == "delta") == (
-        finals[0].response.content
-    )
+    round_starts = [e for e in events if e.type == "round_start"]
+    if round_starts:
+        last_round = round_starts[-1].metadata.get("round_index")
+        final_round_deltas = "".join(
+            e.delta
+            for e in events
+            if e.type == "delta" and e.metadata.get("round_index") == last_round
+        )
+        assert final_round_deltas == finals[0].response.content
+    else:
+        assert "".join(event.delta for event in events if event.type == "delta") == (
+            finals[0].response.content
+        )
     return finals[0].response.content, finals[0].response

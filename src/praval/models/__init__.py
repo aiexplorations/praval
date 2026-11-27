@@ -125,6 +125,7 @@ class ToolSpec(BaseModel):
         default_factory=lambda: {"type": "object", "properties": {}, "required": []}
     )
     strict: bool = False
+    parallel_safe: bool = False
     requires_approval: bool = False
     risk_level: str = "low"
     approval_reason: str = ""

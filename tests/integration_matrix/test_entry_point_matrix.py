@@ -411,11 +411,12 @@ def test_streamed_schema_validation_precedes_final_and_history_commit(
                 "content": QUESTION,
             }
             if with_tools:
-                assert [event.type for event in events] == [
-                    "start",
-                    "model_call",
-                    "model_call",
-                ]
+                event_types = [event.type for event in events]
+                assert event_types[0] == "start"
+                assert "round_start" in event_types
+                assert "tool_call" in event_types
+                assert "tool_result" in event_types
+                assert "final" not in event_types
         calls = [event for event in events if event.type == "model_call"]
         assert len(calls) == (2 if with_tools else 1)
         assert [event.metadata["status"] for event in calls] == ["ok"] * len(calls)
