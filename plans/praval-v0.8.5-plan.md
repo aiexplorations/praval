@@ -17,6 +17,7 @@ v0.8.4 made tool runs correct, retry-safe, and metered. v0.8.5 builds operationa
 3. Add native Ollama per-request context control and tested local-model profiles.
 4. Add decision models (`praval.decide`), calibration metrics (`praval.eval`), budgets, and non-chat metering.
 5. Formalise the memory backend contract (`MemoryBackend` Protocol + registry + contract test suite + memory defect fixes) and add the gated `backend="vajra"` hybrid memory backend.
+6. Add `pursue()`, an experimental objective loop inside one agent: repeated model calls with a programmer-defined check, feedback, budget and a private transcript.
 
 ## Baseline status on `release/v0.8.5`
 
@@ -209,6 +210,22 @@ Each work package runs on a feature branch off `release/v0.8.5` (e.g. `v085/<top
 
 ---
 
+### WP9. Objective loop inside one agent: `pursue()` (experimental)
+
+**Branch:** `v085/pursue`
+**Detail spec:** [praval-v0.8.5-pursue.md](praval-v0.8.5-pursue.md)
+**Files:** new `src/praval/pursue.py`, `src/praval/core/agent.py`, `src/praval/decorators.py`, `src/praval/core/exceptions.py`, `src/praval/__init__.py`, `docs/api-surface.toml`, new `docs/sphinx/guide/pursue.md`, new offline example + `examples/manifest.toml`, `tests/test_pursue.py`.
+
+**Scope:**
+1. `Agent.pursue()` / `Agent.apursue()` and context functions `praval.pursue()` / `praval.apursue()` for `@agent` handlers. One call runs a loop: model reply, programmer-defined check, feedback on failure, next attempt; stop on pass, `max_attempts`, budget, timeout, or a repeated reply.
+2. Checks are any callable returning `CheckResult` or `bool`, sync or async. Helpers: `regex_check`, `json_schema_check`, `function_check`, `agent_check` (another agent judges), `decide_check` (WP6 `Noul`).
+3. Private transcript by default (`history="isolated"`), safe under concurrent spores; optional `commit` of the final pair or the full transcript into `conversation_history`. This avoids the measured cross-spore history leak of `@agent`.
+4. Per-pursuit `BudgetConfig` across all attempts (WP5), cancellation per WP2, events and spans per WP3, every `ModelCall` recorded per attempt; `PursueResult` with all attempts, `stopped_by` and exact usage.
+5. Provider-independent and tool-compatible: each attempt runs the normal tool loop; tool rounds do not count as attempts.
+6. Evidence input: the praval_rsi application-level stopgap (Reasoning Gym, question-only checks) is the first real workload; adjust the API from its results before merge.
+
+---
+
 ## Execution order and waves
 
 ```text
@@ -227,6 +244,7 @@ Wave 3 (decisions, gated Vajra, and local-model certification):
   WP6 (praval.decide + praval.eval calibration)
   WP7-Part B (Vajra adapter + benchmarks — if vajra-search 0.3.0 is on PyPI)
   WP8 (tested local-model profiles — after WP0, WP2, WP3)
+  WP9 (pursue() objective loop — after WP2, WP3, WP5; WP6 only for decide_check)
 ```
 
 ### Shared-file ownership notes
@@ -238,7 +256,7 @@ Wave 3 (decisions, gated Vajra, and local-model certification):
 
 Confirm before or as the relevant wave starts:
 
-1. **Release scope sizing:** All 9 packages (WP0–WP8) are currently targeted for v0.8.5 per the roadmap. Confirm whether to ship all in v0.8.5 or split Wave 3 (`praval.decide` / non-chat metering) to v0.8.6 if needed to ship operational control + memory contract sooner.
+1. **Release scope sizing:** All 10 packages (WP0–WP9) are currently targeted for v0.8.5 per the roadmap. Confirm whether to ship all in v0.8.5 or split Wave 3 (`praval.decide` / non-chat metering) to v0.8.6 if needed to ship operational control + memory contract sooner.
 2. **Vajra score contract (WP7-B):** Keep `vector_similarity` in `MemorySearchResult.scores` (0.0 for lexical-only hits) while retaining top-`limit` BM25 hits, vs returning a normalised fused score. Proposed: keep `vector_similarity` so `similarity_threshold` semantics stay uniform across backends.
 3. **`auto` memory backend selection (WP7-B):** Proposed: `auto` does **not** select Vajra in v0.8.5 (opt-in via `backend="vajra"` only), revisited after benchmarks.
 4. **`ranking` on non-Vajra backends (WP7-A/B):** Proposed: raise `ValueError` on ChromaDB/Qdrant rather than silently ignoring `ranking` with a warning.
@@ -273,6 +291,7 @@ PRAVAL_DOCS_OFFLINE=1 sphinx-build -b html -W --keep-going docs/sphinx docs/_bui
    - Budgets enforce `warn`, `stop`, and `downgrade_reasoning` accurately with `UsageMeter.track()` working across Reef threads.
    - Memory contract suite passes on ChromaDB (Python 3.10–3.14) and Qdrant (service job); if Part B ships, Vajra passes contract suite, Reef concurrency, crash recovery, and LoCoMo/LongMemEval recall parity.
    - Strict kwargs reject unknown arguments with `TypeError`.
+   - `pursue()` stops on pass, `max_attempts`, budget and repeat; isolated transcripts stay separate under concurrent spores; `result.usage` equals the sum of recorded calls.
 2. **Live certification:**
    - Run `examples/certification/live_provider_matrix.py` across OpenAI, Anthropic, Gemini, Cohere, OpenRouter (where keys exist), plus Ollama native context control + `/v1` regression probe and local-model profile checks. Record results in `evidence/`.
    - Run `examples/015_hitl_tool_approval.py` and offline example certification against the built wheel.
@@ -288,4 +307,5 @@ PRAVAL_DOCS_OFFLINE=1 sphinx-build -b html -W --keep-going docs/sphinx docs/_bui
 
 - **Breaking change:** Unknown keyword arguments to `Agent` / `@agent` / `chat` / `generate` / `stream` entry points now raise `TypeError` instead of logging a warning (announced in v0.8.4).
 - **Changed:** `auto_broadcast=True` returned dicts route to the active broadcast channel in `start_agents()`; `stream`/`astream` with tools emit per-round events live instead of replaying after the loop; `UsageMeter.track()` propagates into Reef worker threads; `MemoryManager.shutdown()` shuts down persistent stores; `ranking` on non-Vajra backends raises an error.
+- **Added (experimental):** `pursue()` / `apursue()` and the `praval.pursue` module; no change to `chat()`, `generate()` or the tool loop.
 - **Backwards compatible:** Existing HITL suspended runs from v0.8.4 still resume; `backend="auto"` continues to select ChromaDB → Qdrant → memory-only; Ollama without `context_tokens` continues to use `/v1`.
