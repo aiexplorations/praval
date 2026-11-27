@@ -256,6 +256,7 @@ class OllamaNativeProvider(OpenAIProvider):
         payload: Dict[str, Any] = {
             "model": request.model or self._model_name(),
             "messages": messages,
+            "stream": False,
             "options": {
                 "num_ctx": context_tokens,
             },
@@ -297,12 +298,12 @@ class OllamaNativeProvider(OpenAIProvider):
         raw_tool_calls: List[Dict[str, Any]] = []
         tool_calls_list = message.get("tool_calls", [])
         if tool_calls_list:
-            for tc in tool_calls_list:
+            for idx, tc in enumerate(tool_calls_list):
                 raw_tool_calls.append(tc)
                 func = tc.get("function", {})
                 tool_calls.append(
                     ToolCall(
-                        id=tc.get("id", ""),
+                        id=tc.get("id") or f"call_{idx}",
                         name=func.get("name", ""),
                         arguments=func.get("arguments", {}),
                         raw=tc,
@@ -334,6 +335,8 @@ class OllamaNativeProvider(OpenAIProvider):
                 "openai_endpoint": "chat.completions",
                 "assistant_tool_calls": raw_tool_calls,
                 "ollama_native": True,
+                "ollama_context_tokens": call_params.get("options", {}).get("num_ctx"),
+                "ollama_native_messages": list(call_params.get("messages") or []),
             },
         )
 
@@ -364,22 +367,38 @@ class OllamaNativeProvider(OpenAIProvider):
     def _format_tools_for_ollama_native(
         self, tools: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """Format tools for Ollama native API."""
+        """Format OpenAI-style or legacy Praval tool dicts for Ollama native API."""
+        from ..model_runtime import legacy_tool_to_spec
+
         formatted_tools = []
         for tool in tools:
-            if "function" not in tool or "description" not in tool:
+            if not isinstance(tool, dict):
                 continue
-            func = tool["function"]
-            formatted_tools.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": func.get("name"),
-                        "description": func.get("description"),
-                        "parameters": func.get("parameters", {}),
-                    },
-                }
-            )
+            func = tool.get("function")
+            if isinstance(func, dict):
+                formatted_tools.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": func.get("name"),
+                            "description": func.get("description", ""),
+                            "parameters": func.get("parameters", {}),
+                        },
+                    }
+                )
+            elif callable(func):
+                spec = legacy_tool_to_spec(tool)
+                if spec is not None:
+                    formatted_tools.append(
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": spec.name,
+                                "description": spec.description,
+                                "parameters": spec.parameters,
+                            },
+                        }
+                    )
         return formatted_tools
 
     def _format_tool_specs_for_ollama_native(
@@ -537,6 +556,8 @@ class OllamaNativeProvider(OpenAIProvider):
                 "openai_endpoint": "chat.completions",
                 "assistant_tool_calls": tool_calls,
                 "ollama_native": True,
+                "ollama_context_tokens": payload.get("options", {}).get("num_ctx"),
+                "ollama_native_messages": list(payload.get("messages") or []),
             },
         )
 
@@ -559,10 +580,9 @@ class OllamaNativeProvider(OpenAIProvider):
         payload: Dict[str, Any] = {
             "model": request.model or self._model_name(),
             "messages": messages,
+            "stream": bool(stream),
             "options": {"num_ctx": context_tokens},
         }
-        if stream:
-            payload["stream"] = True
         if request.temperature is not None:
             payload["options"]["temperature"] = request.temperature
         max_output = self._get_max_output_tokens(request)
@@ -596,6 +616,82 @@ class OllamaNativeProvider(OpenAIProvider):
             "/api/chat",
             payload=payload,
             timeout=timeout,
+        )
+        return self._ollama_native_response(data, payload)
+
+    def continue_with_tool_results(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        results: List[Any],
+    ) -> ModelResponse:
+        """Continue an Ollama native tool round while retaining ``num_ctx``."""
+        context_tokens = self._get_context_tokens(request) or response.metadata.get(
+            "ollama_context_tokens"
+        )
+        if context_tokens is None:
+            return super().continue_with_tool_results(request, response, results)
+
+        prior_messages = response.metadata.get("ollama_native_messages")
+        if isinstance(prior_messages, list) and prior_messages:
+            messages = list(prior_messages)
+        else:
+            messages = [
+                self._format_message_for_ollama_native(message)
+                for message in request.messages
+            ]
+
+        assistant_msg: Dict[str, Any] = {
+            "role": "assistant",
+            "content": response.content or "",
+        }
+        if response.tool_calls:
+            assistant_msg["tool_calls"] = [
+                {
+                    "function": {
+                        "name": tc.name,
+                        "arguments": (
+                            tc.arguments if isinstance(tc.arguments, dict) else {}
+                        ),
+                    }
+                }
+                for tc in response.tool_calls
+            ]
+        messages.append(assistant_msg)
+
+        for result in results:
+            messages.append(
+                {
+                    "role": "tool",
+                    "content": str(getattr(result, "content", result)),
+                    "tool_name": str(getattr(result, "name", "")),
+                }
+            )
+
+        payload: Dict[str, Any] = {
+            "model": request.model or self._model_name(),
+            "messages": messages,
+            "stream": False,
+            "options": {"num_ctx": int(context_tokens)},
+        }
+        if request.temperature is not None:
+            payload["options"]["temperature"] = request.temperature
+        max_output = self._get_max_output_tokens(request)
+        if max_output:
+            payload["options"]["num_predict"] = max_output
+        if request.tools:
+            payload["tools"] = self._format_tool_specs_for_ollama_native(request.tools)
+        if request.response_schema is not None:
+            payload["format"] = self._format_ollama_response_schema(
+                request.response_schema
+            )
+        timeout = float(request.timeout or getattr(self.config, "timeout", None) or 60)
+        data = _fetch_ollama_native(
+            self._base_url,
+            "/api/chat",
+            headers={},
+            timeout=timeout,
+            payload=payload,
         )
         return self._ollama_native_response(data, payload)
 

@@ -100,3 +100,20 @@ configuring the server. Praval keeps Chat Completions selected for local
 reasoning requests. Ollama, LM Studio, llama.cpp, and generic compatible
 profiles remain conservative: register a model profile with `reasoning_levels`
 and matching capabilities after verifying that server's native controls.
+
+## Tested Local-Model Profiles (v0.8.5)
+
+Live certification (`examples/certification/local_model_profiles.py`, evidence in
+`evidence/v085-local-model-profiles.md`) verified the following local server and
+model combinations:
+
+| Server | Model | Digest / ID | `/v1` | Native `context_tokens` | Dependent Tools | Structured Output | Live Stream + Tools |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Ollama `0.40.16` | `qwen3.5:2b` | `324d162be6ca` | Pass | Pass (`8192`) | Pass | Pass | Pass |
+| Ollama `0.40.16` | `qwen3.5:4b` | `2a654d98e6fb` | Pass | Pass (`8192`) | Pass | Caveat\* | Pass |
+| oMLX | `Qwen3.5-9B-MLX-4bit` | `Qwen3.5-9B-MLX-4bit` | Pass | n/a | Pass | n/a | Pass |
+
+\*Thinking-capable local models (such as `qwen3.5:4b`) can spend `max_tokens` on
+internal reasoning before emitting final content or JSON; allocate sufficient
+`max_tokens` (e.g. `>= 1024`) and enable `validate_locally=True` on
+`StructuredOutputConfig` to catch empty or truncated JSON early.

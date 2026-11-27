@@ -256,6 +256,7 @@ class TestOllamaNativeInvocation:
         call_args = mock_fetch.call_args
         payload = call_args.kwargs.get("payload")
         assert payload is not None
+        assert payload["stream"] is False
         assert payload["options"]["num_ctx"] == 32768
         assert response.content == "response"
 
@@ -299,6 +300,56 @@ class TestOllamaNativeInvocation:
         assert len(payload["tools"]) == 1
         assert payload["tools"][0]["function"]["name"] == "calculator"
         assert payload["tools"][0]["function"]["description"] == "A calculator"
+
+    @patch("praval.providers.ollama_native._fetch_ollama_native")
+    def test_invoke_native_chat_with_callable_praval_tool(self, mock_fetch):
+        """Legacy Praval tool dicts with Python callables format cleanly."""
+        mock_fetch.return_value = {
+            "model": "qwen3.5:4b",
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "add", "arguments": {"x": 2, "y": 3}}}
+                ],
+            },
+            "done": True,
+        }
+        config = SimpleNamespace(
+            base_url="http://localhost:11434",
+            model="qwen3.5:4b",
+            timeout=60,
+        )
+        provider = OllamaNativeProvider(config)
+
+        def add(x: int, y: int) -> int:
+            return x + y
+
+        request = ModelRequest(
+            provider="ollama-native",
+            model="qwen3.5:4b",
+            messages=[ModelMessage(role="user", content="add 2 and 3")],
+            provider_options={"context_tokens": 8192},
+        )
+        tools = [
+            {
+                "name": "add",
+                "description": "Add two numbers",
+                "function": add,
+                "parameters": {
+                    "x": {"type": "int", "required": True},
+                    "y": {"type": "int", "required": True},
+                },
+            }
+        ]
+        response = provider._invoke_native_chat(
+            request, tools=tools, context_tokens=8192
+        )
+        payload = mock_fetch.call_args.kwargs["payload"]
+        assert payload["stream"] is False
+        assert payload["tools"][0]["function"]["name"] == "add"
+        assert response.tool_calls[0].id == "call_0"
+        assert response.tool_calls[0].name == "add"
 
     @patch("praval.providers.ollama_native._fetch_ollama_native")
     def test_invoke_native_chat_num_predict(self, mock_fetch):
