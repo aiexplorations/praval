@@ -623,15 +623,17 @@ class TestEmbeddedVectorStoreSearch:
         if "$and" in where_clause:
             conditions = where_clause["$and"]
             has_gte = any(
-                "created_at" in c and "$gte" in c["created_at"] for c in conditions
+                "created_at_ts" in c and "$gte" in c["created_at_ts"]
+                for c in conditions
             )
             has_lte = any(
-                "created_at" in c and "$lte" in c["created_at"] for c in conditions
+                "created_at_ts" in c and "$lte" in c["created_at_ts"]
+                for c in conditions
             )
             assert has_gte and has_lte
         else:
             # Single condition
-            assert "created_at" in where_clause
+            assert "created_at_ts" in where_clause
 
     @patch("praval.memory.embedded_store.chromadb")
     def test_search_similarity_threshold(self, mock_chromadb):

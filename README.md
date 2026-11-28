@@ -354,7 +354,7 @@ extras, services, timeouts, and expected artifacts for release certification.
 | v0.8.4 migration | [Migration guide](https://github.com/aiexplorations/praval/blob/main/docs/sphinx/guide/v084-migration.md) |
 | v0.8.3 migration | [Migration guide](https://github.com/aiexplorations/praval/blob/main/docs/sphinx/guide/v083-migration.md) |
 | Release changes | [Changelog](https://github.com/aiexplorations/praval/blob/main/CHANGELOG.md) |
-| Release scope | [0.8.4 release notes](https://github.com/aiexplorations/praval/blob/main/docs/releases/RELEASE_NOTES_0.8.4.md) |
+| Release scope | [0.8.5 release notes](https://github.com/aiexplorations/praval/blob/main/docs/releases/RELEASE_NOTES_0.8.5.md) |
 
 Build the reference documentation locally with warnings treated as errors:
 
@@ -382,7 +382,7 @@ make docs-html
   universal circuit breaker, storage fallback, or automatic reconnect layer.
 - `PravalApp` owns cleanup. It is not an isolated service container.
 
-See the [0.8.4 release notes](https://github.com/aiexplorations/praval/blob/main/docs/releases/RELEASE_NOTES_0.8.4.md)
+See the [0.8.5 release notes](https://github.com/aiexplorations/praval/blob/main/docs/releases/RELEASE_NOTES_0.8.5.md)
 for scope, compatibility details, limitations, and completed certification.
 
 ## Development and release validation

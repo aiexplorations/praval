@@ -22,6 +22,8 @@ class TestMemoryStorageAdapter:
         """Set up test fixtures."""
         self.mock_memory_manager = Mock()
         self.mock_memory_manager.short_term_memory = Mock()
+        self.mock_memory_manager.persistent_store = None
+        self.mock_memory_manager.embedded_store = None
         self.mock_memory_manager.long_term_memory = Mock()
         self.agent_id = "test_agent"
         self.adapter = MemoryStorageAdapter(self.mock_memory_manager, self.agent_id)
@@ -115,7 +117,7 @@ class TestMemoryStorageAdapter:
             accessed_at=datetime.now(),
             access_count=1,
         )
-        self.mock_memory_manager.short_term_memory.get.return_value = mock_entry
+        self.mock_memory_manager.short_term_memory.retrieve.return_value = mock_entry
 
         result = await self.adapter.retrieve_memory_as_data("mem_123")
 
@@ -138,10 +140,8 @@ class TestMemoryStorageAdapter:
             created_at=datetime.now(),
             accessed_at=datetime.now(),
         )
-        self.mock_memory_manager.short_term_memory.get.return_value = None
-        self.mock_memory_manager.long_term_memory.get_memory = AsyncMock(
-            return_value=mock_entry
-        )
+        self.mock_memory_manager.short_term_memory.retrieve.return_value = None
+        self.mock_memory_manager.long_term_memory.retrieve.return_value = mock_entry
 
         result = await self.adapter.retrieve_memory_as_data("mem_456")
 
@@ -162,7 +162,7 @@ class TestMemoryStorageAdapter:
             created_at=datetime.now(),
             accessed_at=datetime.now(),
         )
-        self.mock_memory_manager.short_term_memory.get.return_value = mock_entry
+        self.mock_memory_manager.short_term_memory.retrieve.return_value = mock_entry
 
         result = await self.adapter.retrieve_memory_as_data(
             "mem_789", include_embedding=True
@@ -174,10 +174,8 @@ class TestMemoryStorageAdapter:
     @pytest.mark.asyncio
     async def test_retrieve_memory_not_found(self):
         """Test retrieving non-existent memory."""
-        self.mock_memory_manager.short_term_memory.get.return_value = None
-        self.mock_memory_manager.long_term_memory.get_memory = AsyncMock(
-            return_value=None
-        )
+        self.mock_memory_manager.short_term_memory.retrieve.return_value = None
+        self.mock_memory_manager.long_term_memory.retrieve.return_value = None
 
         result = await self.adapter.retrieve_memory_as_data("nonexistent")
 
@@ -187,7 +185,7 @@ class TestMemoryStorageAdapter:
     @pytest.mark.asyncio
     async def test_retrieve_memory_exception(self):
         """Test memory retrieval with exception."""
-        self.mock_memory_manager.short_term_memory.get.side_effect = Exception(
+        self.mock_memory_manager.short_term_memory.retrieve.side_effect = Exception(
             "Retrieval error"
         )
 
@@ -266,6 +264,8 @@ class TestUnifiedDataInterface:
         """Set up test fixtures."""
         self.mock_memory_manager = Mock()
         self.mock_memory_manager.short_term_memory = Mock()
+        self.mock_memory_manager.persistent_store = None
+        self.mock_memory_manager.embedded_store = None
         self.mock_memory_manager.long_term_memory = Mock()
         self.mock_data_manager = AsyncMock()
         self.agent_id = "test_agent"
@@ -381,7 +381,7 @@ class TestUnifiedDataInterface:
             created_at=datetime.now(),
             accessed_at=datetime.now(),
         )
-        self.mock_memory_manager.short_term_memory.get.return_value = mock_entry
+        self.mock_memory_manager.short_term_memory.retrieve.return_value = mock_entry
         interface = UnifiedDataInterface(
             agent_id=self.agent_id, memory_manager=self.mock_memory_manager
         )
@@ -575,7 +575,7 @@ class TestUnifiedDataInterface:
             created_at=datetime.now(),
             accessed_at=datetime.now(),
         )
-        self.mock_memory_manager.short_term_memory.get.return_value = mock_entry
+        self.mock_memory_manager.short_term_memory.retrieve.return_value = mock_entry
 
         interface = UnifiedDataInterface(
             agent_id=self.agent_id, memory_manager=self.mock_memory_manager
@@ -657,13 +657,15 @@ class TestMemoryStorageAdapterEdgeCases:
         """Set up test fixtures."""
         self.mock_memory_manager = Mock()
         self.mock_memory_manager.short_term_memory = Mock()
+        self.mock_memory_manager.persistent_store = None
+        self.mock_memory_manager.embedded_store = None
         self.mock_memory_manager.long_term_memory = None  # No long-term memory
         self.adapter = MemoryStorageAdapter(self.mock_memory_manager, "edge_agent")
 
     @pytest.mark.asyncio
     async def test_retrieve_memory_no_long_term(self):
         """Test retrieval when long-term memory is not configured."""
-        self.mock_memory_manager.short_term_memory.get.return_value = None
+        self.mock_memory_manager.short_term_memory.retrieve.return_value = None
 
         result = await self.adapter.retrieve_memory_as_data("nonexistent")
 
@@ -696,7 +698,7 @@ class TestMemoryStorageAdapterEdgeCases:
             created_at=datetime.now(),
             accessed_at=datetime.now(),
         )
-        self.mock_memory_manager.short_term_memory.get.return_value = mock_entry
+        self.mock_memory_manager.short_term_memory.retrieve.return_value = mock_entry
 
         result = await self.adapter.retrieve_memory_as_data(
             "embed_test", include_embedding=False

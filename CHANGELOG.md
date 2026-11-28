@@ -7,6 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-11-27
+
+### Added
+
+- **Native async providers & cancellation:** Added native `ainvoke`, `astream`,
+  `acontinue_with_tool_results`, and `aclose` across OpenAI, OpenAI-compatible,
+  Anthropic, Gemini (`aiohttp`), Cohere, and Ollama native providers, plus
+  `Agent.aclose()` and explicit cancellation accounting (`ModelCall.status ==
+  "cancelled"`, `UsageTotals.cancelled_calls`).
+- **Live streaming with tools & parallel tool calls:** `stream()` / `astream()`
+  now emit per-round `round_start`, `delta`, `tool_call`, `tool_result`,
+  `usage`, `model_call`, and `final` events live instead of replaying after the
+  loop. Tools marked `parallel_safe=True` execute concurrently within a round
+  while preserving call order and error isolation.
+- **Durable run checkpoints:** Added `RunCheckpoint`, `CheckpointHook`,
+  `InMemoryCheckpointStore`, `SQLiteCheckpointStore`, and
+  `Agent.resume_from_checkpoint()` / `aresume_from_checkpoint()` to recover
+  from mid-run failures without repeating completed tool side effects.
+- **Budgets & non-chat metering:** Added `BudgetConfig`, `BudgetViolation`, and
+  `BudgetExceededError` with `warn`, `stop`, and `downgrade_reasoning` policies
+  at run, agent, and `UsageMeter.track(budget=...)` scopes. Extended `ModelCall`
+  with explicit `operation`, `modality`, and `units` plus
+  `UsageMeter.totals_by_modality()` covering embeddings, transcription, speech,
+  image, and decision calls.
+- **Experimental decision models & calibration:** Added `praval.decide`
+  (`Noul`, `Choice`, `Score`, `DecisionResult`, `DecisionProvider`,
+  `JevDecisionAdapter`, `DecisionRuntime`) and `praval.eval` calibration
+  metrics (`brier_score`, `expected_calibration_error`, `CalibrationBin`,
+  `CalibrationReport`, `BrierScoreMetric`).
+- **Experimental objective loop (`pursue()`):** Added `Agent.pursue()` /
+  `apursue()`, decorator helpers `praval.pursue()` / `apursue()`, and
+  `praval.pursue` (`CheckResult`, `AttemptContext`, `PursueAttempt`,
+  `PursueResult`, `DefaultFeedback`, `regex_check`, `json_schema_check`,
+  `function_check`, `agent_check`, `decide_check`, `PursueCheckError`,
+  `PursuitFailedError`) with isolated per-pursuit transcripts by default.
+- **Formal memory backend contract:** Added `MemoryBackend`,
+  `SupportsKnowledgeIndexing`, `SupportsAccessTracking`, `MemoryBackendConfig`,
+  `register_memory_backend`, and `available_memory_backends`, plus a shared
+  knowledge loader and cross-backend contract test suite.
+- **Native Ollama context control & local-model certification:** Added
+  `ollama-native` `/api/chat` per-request `context_tokens` (`options.num_ctx`),
+  OpenRouter diagnostics in `praval doctor`, and live local-model profile
+  certification (`examples/certification/local_model_profiles.py`) for Ollama
+  and oMLX.
+- **Public Reef configuration:** Exported `configure_reef()` and `set_reef()`.
+
+### Changed
+
+- **Breaking change:** Unknown keyword arguments to `Agent` / `@agent` / `chat`
+  / `generate` / `stream` / `pursue` entry points now raise `TypeError` instead
+  of logging a warning (announced in v0.8.4).
+- `auto_broadcast=True` returned dicts now route to the active startup channel
+  in `start_agents()`.
+- `UsageMeter.track()` propagates `contextvars.copy_context()` into sync and
+  async Reef worker threads.
+- `OpenAICompatibleProvider` enables `tools=True` by default (opt out via
+  `provider_options={"capabilities": {"tools": False}}`).
+- `@tool` transparently wraps bound methods without losing `self`.
+- `MemoryManager.shutdown()` shuts down persistent vector stores, and
+  `get_active_backend()` reads `backend.persistent`.
+
+### Fixed
+
+- Fixed six memory subsystem defects (`retrieve_memory_as_data`,
+  `EpisodicMemory.archive_old_episodes`, `record_access` persistence,
+  `get_active_backend`, `MemoryManager.shutdown`, ChromaDB mixed UTC-offset
+  temporal filtering and ChromaDB 1.x reopen after shutdown).
+- Fixed live-discovered bugs in `OllamaNativeProvider` (`stream: false` on
+  non-streaming `/api/chat`, callable Praval tool formatting, multi-round
+  `continue_with_tool_results`), `OpenAIProvider.acontinue_with_tool_results`
+  (`result.tool_call_id`), `AnthropicProvider` (`temperature` parameter
+  filtering on newer SDKs), and `GeminiProvider` async HTTP error mapping.
+- Fixed `examples/015_hitl_tool_approval.py` dummy client kwargs and README
+  documentation URL.
+
 ## [0.8.4] - 2026-10-09
 
 ### Added

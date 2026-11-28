@@ -522,3 +522,25 @@ providers = ["ollama", "gemini", "anthropic", "openrouter"]
 timeout_seconds = 900
 expected_artifacts = ["live-provider-tools.json"]
 required_secrets = ["PRAVAL_OLLAMA_MODEL", "PRAVAL_GEMINI_MODEL", "PRAVAL_ANTHROPIC_MODEL", "PRAVAL_OPENROUTER_MODEL", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"]
+
+[[demo]]
+id = "example-018-pursue-verifier"
+path = "018_pursue_verifier.py"
+features = ["runtime.sync"]
+modes = ["offline"]
+execution = "run"
+providers = ["openai"]
+timeout_seconds = 60
+expected_artifacts = []
+required_secrets = []
+
+[[demo]]
+id = "certification-local-model-profiles"
+path = "certification/local_model_profiles.py"
+features = ["runtime.sync", "runtime.async", "tools", "streaming", "provider.openai-compatible"]
+modes = ["live"]
+execution = "run"
+providers = ["ollama"]
+timeout_seconds = 600
+expected_artifacts = ["v085-local-model-profiles.json"]
+required_secrets = []
