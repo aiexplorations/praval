@@ -515,6 +515,7 @@ def run_pursue(
             attempt_call_options = {**mutable_options, "metadata": call_meta}
 
             schema_failure_msg: Optional[str] = None
+            truncated_empty = False
             reply_text = ""
 
             with (
@@ -542,12 +543,20 @@ def run_pursue(
                             **options.runtime_kwargs,
                         )
                         reply_text = str(response.content or "")
+                        truncated_empty = (
+                            response.finish_reason == "length"
+                            and not reply_text.strip()
+                        )
                         transcript.append({"role": "assistant", "content": reply_text})
                     else:
                         response = agent.generate(
                             next_user_message, **attempt_call_options
                         )
                         reply_text = str(response.content or "")
+                        truncated_empty = (
+                            response.finish_reason == "length"
+                            and not reply_text.strip()
+                        )
                 except ProviderInvalidResponseError as exc:
                     schema_failure_msg = str(exc)
                     reply_text = ""
@@ -576,6 +585,18 @@ def run_pursue(
             if schema_failure_msg is not None:
                 check_result = CheckResult(
                     passed=False, feedback=schema_failure_msg, score=0.0
+                )
+            elif truncated_empty:
+                _downgrade_reasoning_option(mutable_options)
+                check_result = CheckResult(
+                    passed=False,
+                    feedback=(
+                        "Your previous reply was truncated (hit max_tokens during "
+                        "reasoning/thinking) before producing a final answer. "
+                        "Be concise and output the final answer directly."
+                    ),
+                    score=0.0,
+                    data={"truncated": True, "finish_reason": "length"},
                 )
             else:
                 with operation_span(
@@ -634,10 +655,11 @@ def run_pursue(
                 passed = True
                 stopped_by = "passed"
                 break
-            if stop_on_repeat and reply_text in seen_replies:
+            if stop_on_repeat and not truncated_empty and reply_text in seen_replies:
                 stopped_by = "no_progress"
                 break
-            seen_replies.add(reply_text)
+            if not truncated_empty:
+                seen_replies.add(reply_text)
             next_user_message = feedback_policy(attempt_record, ctx)
 
     result = _make_partial_result(
@@ -742,6 +764,7 @@ async def arun_pursue(
             attempt_call_options = {**mutable_options, "metadata": call_meta}
 
             schema_failure_msg: Optional[str] = None
+            truncated_empty = False
             reply_text = ""
 
             with (
@@ -774,6 +797,10 @@ async def arun_pursue(
                         else:
                             response = await coro
                         reply_text = str(response.content or "")
+                        truncated_empty = (
+                            response.finish_reason == "length"
+                            and not reply_text.strip()
+                        )
                         transcript.append({"role": "assistant", "content": reply_text})
                     else:
                         coro = agent.agenerate(
@@ -785,6 +812,10 @@ async def arun_pursue(
                         else:
                             response = await coro
                         reply_text = str(response.content or "")
+                        truncated_empty = (
+                            response.finish_reason == "length"
+                            and not reply_text.strip()
+                        )
                 except asyncio.TimeoutError:
                     stopped_by = "timeout"
                     break
@@ -816,6 +847,18 @@ async def arun_pursue(
             if schema_failure_msg is not None:
                 check_result = CheckResult(
                     passed=False, feedback=schema_failure_msg, score=0.0
+                )
+            elif truncated_empty:
+                _downgrade_reasoning_option(mutable_options)
+                check_result = CheckResult(
+                    passed=False,
+                    feedback=(
+                        "Your previous reply was truncated (hit max_tokens during "
+                        "reasoning/thinking) before producing a final answer. "
+                        "Be concise and output the final answer directly."
+                    ),
+                    score=0.0,
+                    data={"truncated": True, "finish_reason": "length"},
                 )
             else:
                 with operation_span(
@@ -876,10 +919,11 @@ async def arun_pursue(
                 passed = True
                 stopped_by = "passed"
                 break
-            if stop_on_repeat and reply_text in seen_replies:
+            if stop_on_repeat and not truncated_empty and reply_text in seen_replies:
                 stopped_by = "no_progress"
                 break
-            seen_replies.add(reply_text)
+            if not truncated_empty:
+                seen_replies.add(reply_text)
             next_user_message = feedback_policy(attempt_record, ctx)
 
     result = _make_partial_result(

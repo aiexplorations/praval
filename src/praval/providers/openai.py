@@ -1785,6 +1785,12 @@ class OpenAIProvider:
     ) -> ModelResponse:
         call_params = self._chat_completion_params(request, tools=tools)
         response = await self._acreate_model_request("chat.completions", call_params)
+        retry_params = self._empty_text_retry_params(call_params, response)
+        if retry_params is not None:
+            response = await self._acreate_model_request(
+                "chat.completions", retry_params
+            )
+            call_params = retry_params
         return self._chat_model_response(response, call_params)
 
     async def _ainvoke_responses(

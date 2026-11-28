@@ -1,0 +1,137 @@
+{
+  "suite": "v085-pursue-live",
+  "results": [
+    {
+      "target": "omlx:Qwen3.5-2B-MLX-4bit",
+      "provider": "openai-compatible",
+      "model": "Qwen3.5-2B-MLX-4bit",
+      "invoice_invariant": {
+        "passed": true,
+        "stopped_by": "passed",
+        "attempts": 2,
+        "total_tokens": 2702,
+        "duration_ms": 8018.9,
+        "isolated_history_clean": true,
+        "usage_reconciled": true
+      },
+      "feedback_revision_loop": {
+        "passed": true,
+        "stopped_by": "passed",
+        "attempts": 2,
+        "total_tokens": 2349,
+        "duration_ms": 7541.2,
+        "answer_preview": "Coral reefs are vast underwater mountains that support a vast diversity of marine life and serve as critical habitats fo"
+      }
+    },
+    {
+      "target": "omlx:Qwen3.5-9B-MLX-4bit",
+      "provider": "openai-compatible",
+      "model": "Qwen3.5-9B-MLX-4bit",
+      "invoice_invariant": {
+        "passed": false,
+        "stopped_by": "no_progress",
+        "attempts": 3,
+        "total_tokens": 4608,
+        "duration_ms": 35755.3,
+        "isolated_history_clean": true,
+        "usage_reconciled": true
+      },
+      "feedback_revision_loop": {
+        "passed": true,
+        "stopped_by": "passed",
+        "attempts": 2,
+        "total_tokens": 2354,
+        "duration_ms": 22427.6,
+        "answer_preview": "Coral reefs are vibrant underwater ecosystems that support a vast diversity of marine life while acting as critical natu"
+      }
+    },
+    {
+      "target": "omlx:LFM2.5-1.2B-Instruct-MLX-8bit",
+      "provider": "openai-compatible",
+      "model": "LFM2.5-1.2B-Instruct-MLX-8bit",
+      "invoice_invariant": {
+        "passed": true,
+        "stopped_by": "passed",
+        "attempts": 1,
+        "total_tokens": 128,
+        "duration_ms": 236.4,
+        "isolated_history_clean": true,
+        "usage_reconciled": true
+      },
+      "feedback_revision_loop": {
+        "passed": true,
+        "stopped_by": "passed",
+        "attempts": 2,
+        "total_tokens": 145,
+        "duration_ms": 187.9,
+        "answer_preview": "Coral reefs are vibrant underwater ecosystems built by coral polyps. VERIFIED_CODE: 7391"
+      }
+    },
+    {
+      "target": "omlx:GLM-4.7-Flash-MLX-4bit",
+      "provider": "openai-compatible",
+      "model": "GLM-4.7-Flash-MLX-4bit",
+      "invoice_invariant": {
+        "passed": true,
+        "stopped_by": "passed",
+        "attempts": 1,
+        "total_tokens": 1232,
+        "duration_ms": 11160.1,
+        "isolated_history_clean": true,
+        "usage_reconciled": true
+      },
+      "feedback_revision_loop": {
+        "passed": true,
+        "stopped_by": "passed",
+        "attempts": 2,
+        "total_tokens": 849,
+        "duration_ms": 7505.2,
+        "answer_preview": "Coral reefs are vibrant, underwater ecosystems often called the \"rainforests of the sea\" because of their incredible bio"
+      }
+    },
+    {
+      "target": "ollama-native:qwen3.5:2b",
+      "provider": "ollama-native",
+      "model": "qwen3.5:2b",
+      "invoice_invariant": {
+        "passed": true,
+        "stopped_by": "passed",
+        "attempts": 1,
+        "total_tokens": 2589,
+        "duration_ms": 31876.8,
+        "isolated_history_clean": true,
+        "usage_reconciled": true
+      },
+      "feedback_revision_loop": {
+        "passed": true,
+        "stopped_by": "passed",
+        "attempts": 2,
+        "total_tokens": 6633,
+        "duration_ms": 79359.0,
+        "answer_preview": "Coral reefs are vibrant, complex underwater ecosystems that provide shelter for millions of marine species and form the "
+      }
+    },
+    {
+      "target": "cohere:command-a-03-2025",
+      "provider": "cohere",
+      "model": "command-a-03-2025",
+      "invoice_invariant": {
+        "passed": true,
+        "stopped_by": "passed",
+        "attempts": 1,
+        "total_tokens": 127,
+        "duration_ms": 8622.7,
+        "isolated_history_clean": true,
+        "usage_reconciled": true
+      },
+      "feedback_revision_loop": {
+        "passed": true,
+        "stopped_by": "passed",
+        "attempts": 2,
+        "total_tokens": 124,
+        "duration_ms": 1426.5,
+        "answer_preview": "Coral reefs are vibrant underwater ecosystems that support a vast array of marine life. VERIFIED_CODE: 7391"
+      }
+    }
+  ]
+}

@@ -6,7 +6,7 @@ import ipaddress
 import os
 import threading
 from collections import OrderedDict
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 import openai
@@ -96,6 +96,56 @@ class OpenAICompatibleProvider(OpenAIProvider):
 
     def _client_default_headers(self) -> Dict[str, str]:
         return {}
+
+    def _empty_text_retry_params(
+        self,
+        call_params: Dict[str, Any],
+        response: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """Recover when a local thinking model exhausts max_tokens with empty text."""
+        finish_reason = self._chat_choice_finish_reason(response)
+        if finish_reason != "length":
+            return super()._empty_text_retry_params(call_params, response)
+
+        choice = self._first_chat_choice(response)
+        message = self._chat_choice_message(choice)
+        if message is None:
+            return None
+        if self._event_value(message, "tool_calls", None):
+            return None
+        if self._extract_chat_message_text(message).strip():
+            return None
+
+        has_reasoning = any(
+            bool(self._event_value(message, field, None))
+            for field in ("reasoning_content", "reasoning", "reasoning_details")
+        )
+        if not has_reasoning:
+            usage = self._event_value(response, "usage", None)
+            details = self._event_value(usage, "completion_tokens_details", None)
+            reasoning_tokens = self._event_value(details, "reasoning_tokens", 0)
+            has_reasoning = bool(reasoning_tokens)
+        if not has_reasoning:
+            return None
+
+        extra_body = dict(call_params.get("extra_body") or {})
+        ctk = dict(extra_body.get("chat_template_kwargs") or {})
+        if ctk.get("enable_thinking") is False:
+            # Already retried with thinking disabled; avoid infinite loop.
+            return None
+
+        retry_params = dict(call_params)
+        current_tokens = self._chat_completion_token_budget(call_params)
+        retry_params["max_tokens"] = max(current_tokens * 2, 4096)
+        retry_params.pop("max_completion_tokens", None)
+        if (
+            ctk.get("enable_thinking") is not True
+            and "reasoning_effort" not in call_params
+        ):
+            ctk["enable_thinking"] = False
+            extra_body["chat_template_kwargs"] = ctk
+            retry_params["extra_body"] = extra_body
+        return retry_params
 
     def _chat_model_response(
         self, response: Any, call_params: Dict[str, Any]

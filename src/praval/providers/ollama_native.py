@@ -21,7 +21,7 @@ from ..models import (
     ToolCall,
     Usage,
 )
-from .openai import OpenAIProvider
+from .openai_compatible import OpenAICompatibleProvider
 
 
 def _fetch_ollama_native(
@@ -136,7 +136,7 @@ async def _afetch_ollama_native_stream(
         raise ProviderError("Ollama native API could not be reached") from exc
 
 
-class OllamaNativeProvider(OpenAIProvider):
+class OllamaNativeProvider(OpenAICompatibleProvider):
     """Ollama provider using native /api/chat endpoint with context control.
 
     When provider_options contains 'context_tokens', this provider uses Ollama's
@@ -161,13 +161,17 @@ class OllamaNativeProvider(OpenAIProvider):
     )
 
     def __init__(self, config: Any):
+        raw_base = getattr(config, "base_url", None) or "http://localhost:11434"
+        native_root = str(raw_base).rstrip("/")
+        if native_root.endswith("/v1"):
+            native_root = native_root[:-3]
+        self._base_url = native_root
+        if not getattr(config, "base_url", None):
+            try:
+                setattr(config, "base_url", f"{native_root}/v1")
+            except Exception:
+                pass
         super().__init__(config)
-        base_url = getattr(self, "_base_url", None)
-        if not base_url:
-            base_url = getattr(config, "base_url", None) or "http://localhost:11434"
-            if base_url.endswith("/v1"):
-                base_url = base_url[:-3]
-        self._base_url = base_url.rstrip("/")
 
         self._parameter_lock = threading.RLock()
         self._parameter_policies = OrderedDict()
@@ -211,7 +215,8 @@ class OllamaNativeProvider(OpenAIProvider):
     def _client_default_headers(self) -> Dict[str, str]:
         return {}
 
-    def _validate_base_url(self, base_url: str) -> None:
+    @staticmethod
+    def _validate_base_url(base_url: str) -> None:
         """Validate Ollama base URL."""
         from urllib.parse import urlparse
 
@@ -278,6 +283,8 @@ class OllamaNativeProvider(OpenAIProvider):
             payload["format"] = self._format_ollama_response_schema(
                 request.response_schema
             )
+        if "think" in request.provider_options:
+            payload["think"] = bool(request.provider_options["think"])
 
         response = _fetch_ollama_native(
             self._base_url,
@@ -286,7 +293,33 @@ class OllamaNativeProvider(OpenAIProvider):
             timeout=timeout,
             payload=payload,
         )
+        if self._should_retry_empty_thinking(response, payload):
+            retry_payload = {**payload, "think": False}
+            response = _fetch_ollama_native(
+                self._base_url,
+                "/api/chat",
+                headers={},
+                timeout=timeout,
+                payload=retry_payload,
+            )
+            payload = retry_payload
         return self._ollama_native_response(response, payload)
+
+    @staticmethod
+    def _should_retry_empty_thinking(
+        response: Dict[str, Any], payload: Dict[str, Any]
+    ) -> bool:
+        """Return True when Ollama hit length during thinking with empty content."""
+        if payload.get("think") is True or payload.get("think") is False:
+            return False
+        if response.get("done_reason") != "length":
+            return False
+        message = response.get("message") or {}
+        if message.get("tool_calls"):
+            return False
+        if str(message.get("content") or "").strip():
+            return False
+        return bool(message.get("thinking"))
 
     def _ollama_native_response(
         self, response: Dict[str, Any], call_params: Dict[str, Any]
@@ -617,6 +650,15 @@ class OllamaNativeProvider(OpenAIProvider):
             payload=payload,
             timeout=timeout,
         )
+        if self._should_retry_empty_thinking(data, payload):
+            retry_payload = {**payload, "think": False}
+            data = await _afetch_ollama_native(
+                self._base_url,
+                "/api/chat",
+                payload=retry_payload,
+                timeout=timeout,
+            )
+            payload = retry_payload
         return self._ollama_native_response(data, payload)
 
     def continue_with_tool_results(

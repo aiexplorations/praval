@@ -544,3 +544,14 @@ providers = ["ollama"]
 timeout_seconds = 600
 expected_artifacts = ["v085-local-model-profiles.json"]
 required_secrets = []
+
+[[demo]]
+id = "certification-live-pursue"
+path = "certification/live_pursue.py"
+features = ["runtime.sync", "provider.openai-compatible", "provider.cohere"]
+modes = ["live"]
+execution = "run"
+providers = ["ollama", "cohere"]
+timeout_seconds = 600
+expected_artifacts = ["v085-pursue.json"]
+required_secrets = []
