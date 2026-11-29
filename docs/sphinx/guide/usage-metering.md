@@ -96,15 +96,37 @@ Three policies are supported when a threshold is reached before the next provide
 - `warn`: logs a warning, appends an entry to `response.metadata["budget_events"]`, and continues.
 - `downgrade_reasoning`: steps down portable reasoning effort (`xhigh` -> `high` -> `medium` -> `low` -> `none`), records the downgrade in `response.metadata["budget_events"]`, and continues.
 
+```python
+from praval import Agent, BudgetConfig, BudgetExceededError
+from praval.metering import Price, PriceTable, UsageMeter
+
+prices = PriceTable({("openai", "gpt-5.4-mini"): Price(0.75, 4.50)})
+meter = UsageMeter()
+agent = Agent(
+    "analyst",
+    provider="openai",
+    model="gpt-5.4-mini",
+    budget=BudgetConfig(max_total_tokens=100_000, policy="warn"),
+)
+
+with meter.track(budget=BudgetConfig(max_cost_usd=0.25, prices=prices, policy="stop")):
+    response = agent.generate(
+        "Summarize the quarterly report.",
+        budget=BudgetConfig(max_total_tokens=10_000, policy="downgrade_reasoning"),
+        reasoning="high",
+    )
+```
+
 ## Non-chat metering
 
 `ModelCall` carries explicit `operation` (`invoke`, `stream`, `continue`, `resume`,
-`embed`, `transcribe`, `speak`, `image`), `modality` (`chat`, `embedding`,
-`transcription`, `speech`, `image`), and optional modality-specific `units`
-(such as `input_count`, `characters`, `duration_seconds`, or `image_count`).
-`EmbeddingRuntime` exposes `embedding_runtime.usage`, and `Agent.transcribe()` /
-`Agent.speak()` record into `agent.usage` and any enclosing `meter.track()`.
-Use `meter.totals_by_modality()` to reconcile chat and non-chat totals separately.
+`embed`, `transcribe`, `speak`, `image`, `decide`), `modality` (`chat`, `embedding`,
+`transcription`, `speech`, `image`, `decision`), and optional modality-specific
+`units` (such as `input_count`, `characters`, `duration_seconds`, or
+`image_count`). `EmbeddingRuntime` exposes `embedding_runtime.usage`, and
+`Agent.transcribe()` / `Agent.speak()` record into `agent.usage` and any
+enclosing `meter.track()`. Use `meter.totals_by_modality()` to reconcile chat
+and non-chat totals separately.
 
 ## API
 

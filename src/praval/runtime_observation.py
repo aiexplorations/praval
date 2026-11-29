@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import sys
@@ -867,7 +868,7 @@ def trace_operation(name: str) -> Any:
     """Decorate a sync or async lower-level runtime operation with a span."""
 
     def decorator(func: Any) -> Any:
-        if asyncio.iscoroutinefunction(func):
+        if inspect.iscoroutinefunction(func):
 
             @wraps(func)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:

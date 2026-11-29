@@ -76,3 +76,16 @@ Closing a stream early (`stream.close()` or `await astream.aclose()`) closes
 the underlying provider HTTP stream, records the `ModelCall` with
 `status="cancelled"` and any usage reported so far, and leaves only the user
 turn in `conversation_history`.
+
+```python
+stream = agent.stream("Solve this puzzle step by step.")
+reasoning_chunks = 0
+for event in stream:
+    if event.type == "reasoning_delta":
+        reasoning_chunks += 1
+        if reasoning_chunks >= 50:
+            stream.close()  # closes HTTP stream and records status="cancelled"
+            break
+    elif event.type == "delta":
+        print(event.delta, end="", flush=True)
+```
