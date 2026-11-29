@@ -56,6 +56,15 @@ Inside an `@agent` handler, call `pursue(...)` or `await apursue(...)` just like
 - `agent_check(judge_agent, rubric)`: grades replies via another `Agent` (metered under the pursuit).
 - `decide_check(decision_runtime, noul, threshold=...)`: experimental check using `praval.decide.Noul`.
 
+## Budget Forcing
+
+When running thinking models with a bounded token limit, pass
+`budget_forcing=BudgetForcingConfig(answer_max_tokens=512)` to `pursue()` or
+`apursue()`. If an attempt is truncated mid-thinking (`response.truncated` with
+empty `content` and non-empty `response.reasoning`), Praval closes the thinking
+phase and issues a bounded follow-up call to extract the final answer, metering
+both calls under the pursuit.
+
 ## API
 
 ```{automodule} praval.pursue

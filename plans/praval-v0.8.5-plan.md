@@ -226,6 +226,21 @@ Each work package runs on a feature branch off `release/v0.8.5` (e.g. `v085/<top
 
 ---
 
+### WP10. Reasoning text in responses and streams, early stop, recovery opt-out, and budget forcing
+
+**Branch:** `v085/reasoning-text`
+**Detail spec:** [praval-v0.8.5-reasoning-text.md](praval-v0.8.5-reasoning-text.md)
+**Files:** `src/praval/models/__init__.py`, `src/praval/providers/openai.py`, `src/praval/providers/openai_compatible.py`, `src/praval/providers/ollama_native.py`, `src/praval/providers/anthropic.py`, `src/praval/providers/gemini.py`, `src/praval/model_runtime.py`, `src/praval/core/agent.py`, `src/praval/pursue.py`, `docs/sphinx/guide/streaming.md`, `docs/sphinx/guide/pursue.md`, `docs/api-surface.toml`, plus tests.
+
+**Scope:**
+1. `ModelResponse.reasoning` (and `truncated`) filled by every adapter that receives reasoning; `chat()` and history unchanged.
+2. `ModelEvent(type="reasoning_delta")` in `stream`/`astream`, so a caller can watch a thinking model as it thinks (on by default, opt-out via `stream_options={"reasoning": False}`).
+3. Early stop: closing a stream closes the provider HTTP stream, records a `cancelled` `ModelCall` with partial usage, and keeps history parity.
+4. Per-request opt-out of the empty-reply recovery (`provider_options={"empty_reply_retry": False}`), and a `recovered_from="empty_reply"` record when recovery runs.
+5. Native budget forcing (`BudgetForcingConfig` in `pursue()` / `apursue()`): when a thinking model is cut (`truncated and not content and reasoning`), close the thinking phase and elicit the final answer within `answer_max_tokens`, metered under the same pursuit.
+
+---
+
 ## Execution order and waves
 
 ```text
@@ -245,6 +260,7 @@ Wave 3 (decisions, gated Vajra, and local-model certification):
   WP7-Part B (Vajra adapter + benchmarks — if vajra-search 0.3.0 is on PyPI)
   WP8 (tested local-model profiles — after WP0, WP2, WP3)
   WP9 (pursue() objective loop — after WP2, WP3, WP5; WP6 only for decide_check)
+  WP10 (reasoning text, reasoning deltas, early stop; after WP3, before WP8 live profiles)
 ```
 
 ### Shared-file ownership notes

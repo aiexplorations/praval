@@ -38,7 +38,7 @@ from .core.exceptions import (
     PursuitFailedError,
 )
 from .metering import BudgetConfig, ModelCall, UsageMeter, UsageTotals
-from .models import ReasoningConfig
+from .models import BudgetForcingConfig, ReasoningConfig
 from .runtime_observation import operation_span
 
 logger = logging.getLogger(__name__)
@@ -410,6 +410,105 @@ def _initial_isolated_transcript(agent: Any) -> List[Dict[str, Any]]:
     return messages
 
 
+def _build_budget_force_request_args(
+    agent: Any,
+    *,
+    transcript: List[Dict[str, Any]],
+    cut_reasoning: str,
+    budget_forcing: BudgetForcingConfig,
+    base_options: Dict[str, Any],
+    entry_point: str,
+) -> Tuple[List[Dict[str, Any]], Any]:
+    """Build messages and runtime options for a forced-answer follow-up call."""
+    forced_messages = [
+        *transcript,
+        {
+            "role": "user",
+            "content": (
+                f"Previous partial reasoning:\n{cut_reasoning}\n\n"
+                f"{budget_forcing.force_text}"
+            ),
+        },
+    ]
+    force_opts = dict(base_options)
+    p_opts = dict(force_opts.get("provider_options") or {})
+    if getattr(agent, "provider_name", "") == "ollama-native":
+        p_opts["think"] = False
+    else:
+        extra_body = dict(p_opts.get("extra_body") or {})
+        ctk = dict(extra_body.get("chat_template_kwargs") or {})
+        ctk["enable_thinking"] = False
+        extra_body["chat_template_kwargs"] = ctk
+        p_opts["extra_body"] = extra_body
+    p_opts["empty_reply_retry"] = False
+    force_opts["provider_options"] = p_opts
+    force_opts.pop("reasoning", None)
+    options = agent._runtime_call_options(force_opts, entry_point=entry_point)
+    return forced_messages, options
+
+
+def _run_budget_force_sync(
+    agent: Any,
+    *,
+    transcript: List[Dict[str, Any]],
+    cut_reasoning: str,
+    budget_forcing: BudgetForcingConfig,
+    base_options: Dict[str, Any],
+) -> Any:
+    forced_messages, options = _build_budget_force_request_args(
+        agent,
+        transcript=transcript,
+        cut_reasoning=cut_reasoning,
+        budget_forcing=budget_forcing,
+        base_options=base_options,
+        entry_point="pursue",
+    )
+    req_kwargs = {
+        k: v
+        for k, v in options.runtime_kwargs.items()
+        if k not in {"checkpoint_hook", "run_id", "budget"}
+    }
+    req = agent.runtime._build_request(
+        messages=options.request_messages(forced_messages),
+        tools=options.tools,
+        hitl_context=agent._build_hitl_context(str(uuid.uuid4())),
+        **req_kwargs,
+    )
+    req.max_output_tokens = budget_forcing.answer_max_tokens
+    return agent.runtime._invoke_with_retries(req, tools=options.tools)
+
+
+async def _run_budget_force_async(
+    agent: Any,
+    *,
+    transcript: List[Dict[str, Any]],
+    cut_reasoning: str,
+    budget_forcing: BudgetForcingConfig,
+    base_options: Dict[str, Any],
+) -> Any:
+    forced_messages, options = _build_budget_force_request_args(
+        agent,
+        transcript=transcript,
+        cut_reasoning=cut_reasoning,
+        budget_forcing=budget_forcing,
+        base_options=base_options,
+        entry_point="apursue",
+    )
+    req_kwargs = {
+        k: v
+        for k, v in options.runtime_kwargs.items()
+        if k not in {"checkpoint_hook", "run_id", "budget"}
+    }
+    req = agent.runtime._build_request(
+        messages=options.request_messages(forced_messages),
+        tools=options.tools,
+        hitl_context=agent._build_hitl_context(str(uuid.uuid4())),
+        **req_kwargs,
+    )
+    req.max_output_tokens = budget_forcing.answer_max_tokens
+    return await agent.runtime._ainvoke_with_retries(req, tools=options.tools)
+
+
 def _make_partial_result(
     *,
     attempts: List[PursueAttempt],
@@ -443,6 +542,7 @@ def run_pursue(
     history: HistoryMode = "isolated",
     commit: CommitMode = "none",
     budget: Optional[BudgetConfig] = None,
+    budget_forcing: Optional[BudgetForcingConfig] = None,
     timeout: Optional[float] = None,
     stop_on_repeat: bool = True,
     on_exhausted: ExhaustedPolicy = "return_last",
@@ -513,6 +613,10 @@ def run_pursue(
             call_meta["pursue_id"] = pursue_id
             call_meta["pursue_attempt"] = attempt_idx
             attempt_call_options = {**mutable_options, "metadata": call_meta}
+            if budget_forcing is not None and budget_forcing.enabled:
+                p_opts = dict(attempt_call_options.get("provider_options") or {})
+                p_opts.setdefault("empty_reply_retry", False)
+                attempt_call_options["provider_options"] = p_opts
 
             schema_failure_msg: Optional[str] = None
             truncated_empty = False
@@ -543,6 +647,23 @@ def run_pursue(
                             **options.runtime_kwargs,
                         )
                         reply_text = str(response.content or "")
+                        if (
+                            budget_forcing is not None
+                            and budget_forcing.enabled
+                            and response.truncated
+                            and not reply_text.strip()
+                            and response.reasoning
+                            and response.reasoning.strip()
+                        ):
+                            forced_response = _run_budget_force_sync(
+                                agent,
+                                transcript=list(transcript),
+                                cut_reasoning=response.reasoning,
+                                budget_forcing=budget_forcing,
+                                base_options=attempt_call_options,
+                            )
+                            reply_text = str(forced_response.content or "")
+                            response = forced_response
                         truncated_empty = (
                             response.finish_reason == "length"
                             and not reply_text.strip()
@@ -693,6 +814,7 @@ async def arun_pursue(
     history: HistoryMode = "isolated",
     commit: CommitMode = "none",
     budget: Optional[BudgetConfig] = None,
+    budget_forcing: Optional[BudgetForcingConfig] = None,
     timeout: Optional[float] = None,
     stop_on_repeat: bool = True,
     on_exhausted: ExhaustedPolicy = "return_last",
@@ -762,6 +884,10 @@ async def arun_pursue(
             call_meta["pursue_id"] = pursue_id
             call_meta["pursue_attempt"] = attempt_idx
             attempt_call_options = {**mutable_options, "metadata": call_meta}
+            if budget_forcing is not None and budget_forcing.enabled:
+                p_opts = dict(attempt_call_options.get("provider_options") or {})
+                p_opts.setdefault("empty_reply_retry", False)
+                attempt_call_options["provider_options"] = p_opts
 
             schema_failure_msg: Optional[str] = None
             truncated_empty = False
@@ -797,6 +923,23 @@ async def arun_pursue(
                         else:
                             response = await coro
                         reply_text = str(response.content or "")
+                        if (
+                            budget_forcing is not None
+                            and budget_forcing.enabled
+                            and response.truncated
+                            and not reply_text.strip()
+                            and response.reasoning
+                            and response.reasoning.strip()
+                        ):
+                            forced_response = await _run_budget_force_async(
+                                agent,
+                                transcript=list(transcript),
+                                cut_reasoning=response.reasoning,
+                                budget_forcing=budget_forcing,
+                                base_options=attempt_call_options,
+                            )
+                            reply_text = str(forced_response.content or "")
+                            response = forced_response
                         truncated_empty = (
                             response.finish_reason == "length"
                             and not reply_text.strip()

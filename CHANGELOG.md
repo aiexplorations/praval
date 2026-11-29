@@ -41,7 +41,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `praval.pursue` (`CheckResult`, `AttemptContext`, `PursueAttempt`,
   `PursueResult`, `DefaultFeedback`, `regex_check`, `json_schema_check`,
   `function_check`, `agent_check`, `decide_check`, `PursueCheckError`,
-  `PursuitFailedError`) with isolated per-pursuit transcripts by default.
+  `PursuitFailedError`) with isolated per-pursuit transcripts by default and
+  native `BudgetForcingConfig` for cut thinking models.
+- **Reasoning text, `reasoning_delta`, early stream stop, and recovery opt-out:**
+  Added `ModelResponse.reasoning` and `ModelResponse.truncated` across
+  OpenAI-compatible/OpenRouter, Ollama native, Anthropic, and Gemini; added
+  `ModelEvent(type="reasoning_delta")` in `stream()` / `astream()` (opt-out via
+  `stream_options={"reasoning": False}`, never entering history); early stream
+  close (`close()` / `aclose()`) closes the underlying HTTP stream and records
+  `ModelCall(status="cancelled")`; added `provider_options={"empty_reply_retry": False}`
+  opt-out alongside automatic local thinking-exhaustion recovery.
 - **Formal memory backend contract:** Added `MemoryBackend`,
   `SupportsKnowledgeIndexing`, `SupportsAccessTracking`, `MemoryBackendConfig`,
   `register_memory_backend`, and `available_memory_backends`, plus a shared
