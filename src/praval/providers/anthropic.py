@@ -9,7 +9,7 @@ import asyncio
 import inspect
 import os
 import re
-from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Tuple
 
 import anthropic
 
@@ -207,10 +207,15 @@ class AnthropicProvider:
             )
             for block in tool_uses
         ]
+        reasoning, redacted = self._extract_thinking(response)
         finish_reason = self._event_value(response, "stop_reason", None)
         metadata: Dict[str, Any] = {
             "anthropic_assistant_content": serialized_content,
         }
+        if reasoning is not None:
+            metadata["reasoning_kind"] = "full"
+        if redacted:
+            metadata["reasoning_redacted"] = True
         if tool_uses:
             # Keep every earlier turn so later rounds resend the whole run.
             # Assistant blocks, including signed thinking blocks, stay as
@@ -221,9 +226,47 @@ class AnthropicProvider:
             ]
         return ModelResponse(
             content=self._extract_text(response),
+            reasoning=reasoning,
             provider=self.provider_name,
             model=call_params["model"],
             tool_calls=tool_calls,
+            raw=response,
+            usage=self._extract_usage(response),
+            finish_reason=finish_reason if isinstance(finish_reason, str) else None,
+            metadata=metadata,
+        )
+
+    def _extract_thinking(self, response: Any) -> Tuple[Optional[str], bool]:
+        """Extract Anthropic thinking blocks; omit redacted_thinking ciphertext."""
+        blocks = self._event_value(response, "content", None) or []
+        parts: List[str] = []
+        redacted = False
+        for block in blocks:
+            btype = self._event_value(block, "type", None)
+            if btype == "thinking":
+                text = self._event_value(block, "thinking", None)
+                if isinstance(text, str) and text:
+                    parts.append(text)
+            elif btype == "redacted_thinking":
+                redacted = True
+        return ("\n\n".join(parts) if parts else None), redacted
+
+    def _model_response_from_anthropic(
+        self, response: Any, model: str
+    ) -> ModelResponse:
+        """Build a normalized ModelResponse from an Anthropic SDK message."""
+        reasoning, redacted = self._extract_thinking(response)
+        finish_reason = self._event_value(response, "stop_reason", None)
+        metadata: Dict[str, Any] = {}
+        if reasoning is not None:
+            metadata["reasoning_kind"] = "full"
+        if redacted:
+            metadata["reasoning_redacted"] = True
+        return ModelResponse(
+            content=self._extract_text(response),
+            reasoning=reasoning,
+            provider=self.provider_name,
+            model=model,
             raw=response,
             usage=self._extract_usage(response),
             finish_reason=finish_reason if isinstance(finish_reason, str) else None,

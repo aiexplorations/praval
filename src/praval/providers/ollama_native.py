@@ -293,7 +293,9 @@ class OllamaNativeProvider(OpenAICompatibleProvider):
             timeout=timeout,
             payload=payload,
         )
-        if self._should_retry_empty_thinking(response, payload):
+        if request.provider_options.get(
+            "empty_reply_retry", True
+        ) is not False and self._should_retry_empty_thinking(response, payload):
             retry_payload = {**payload, "think": False}
             response = _fetch_ollama_native(
                 self._base_url,
@@ -326,6 +328,10 @@ class OllamaNativeProvider(OpenAICompatibleProvider):
     ) -> ModelResponse:
         message = response.get("message", {})
         content = message.get("content", "")
+        raw_thinking = message.get("thinking")
+        reasoning = (
+            raw_thinking if isinstance(raw_thinking, str) and raw_thinking else None
+        )
 
         tool_calls: List[ToolCall] = []
         raw_tool_calls: List[Dict[str, Any]] = []
@@ -356,21 +362,25 @@ class OllamaNativeProvider(OpenAICompatibleProvider):
                         total_tokens=((prompt_tokens or 0) + (completion_tokens or 0)),
                     )
 
+        meta: Dict[str, Any] = {
+            "openai_endpoint": "chat.completions",
+            "assistant_tool_calls": raw_tool_calls,
+            "ollama_native": True,
+            "ollama_context_tokens": call_params.get("options", {}).get("num_ctx"),
+            "ollama_native_messages": list(call_params.get("messages") or []),
+        }
+        if reasoning is not None:
+            meta["reasoning_kind"] = "full"
         return ModelResponse(
             content=content,
+            reasoning=reasoning,
             provider="ollama-native",
             model=call_params.get("model", "local-model"),
             tool_calls=tool_calls if tool_calls else [],
             raw=response,
             usage=usage,
             finish_reason=response.get("done_reason"),
-            metadata={
-                "openai_endpoint": "chat.completions",
-                "assistant_tool_calls": raw_tool_calls,
-                "ollama_native": True,
-                "ollama_context_tokens": call_params.get("options", {}).get("num_ctx"),
-                "ollama_native_messages": list(call_params.get("messages") or []),
-            },
+            metadata=meta,
         )
 
     def _format_message_for_ollama_native(self, message: Any) -> Dict[str, Any]:

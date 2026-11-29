@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, AsyncIterator, Dict, Iterator, List, Literal, Optional, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .observation import (
     NOOP_OBSERVATION_RECORDER,
@@ -346,12 +346,28 @@ class ModelRequest(BaseModel):
     hitl_context: Optional[Dict[str, Any]] = None
 
 
+class BudgetForcingConfig(BaseModel):
+    """Configuration for closing a cut thinking phase and eliciting a final answer."""
+
+    enabled: bool = True
+    answer_max_tokens: int = Field(default=512, ge=1)
+    force_text: str = (
+        "Considering the limited time, I have to give the solution based on "
+        "the thinking directly now."
+    )
+
+
+_LENGTH_FINISH_REASONS = frozenset({"length", "max_tokens", "MAX_TOKENS"})
+
+
 class ModelResponse(BaseModel):
     """Provider-neutral model response."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     content: str = ""
+    reasoning: Optional[str] = None
+    truncated: bool = False
     provider: Optional[str] = None
     model: Optional[str] = None
     messages: List[ModelMessage] = Field(default_factory=list)
@@ -360,6 +376,12 @@ class ModelResponse(BaseModel):
     finish_reason: Optional[str] = None
     raw: Any = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _populate_truncated_from_finish_reason(self) -> "ModelResponse":
+        if not self.truncated and self.finish_reason in _LENGTH_FINISH_REASONS:
+            self.truncated = True
+        return self
 
     @property
     def text(self) -> str:

@@ -72,6 +72,7 @@ from .metering import BudgetConfig
 from .model_runtime import ModelRuntime
 from .models import (
     AudioResponse,
+    BudgetForcingConfig,
     ContentPart,
     EmbeddingRequest,
     EmbeddingResponse,
@@ -284,6 +285,7 @@ __all__ = [
     "InterventionRequired",
     "HITLConfigurationError",
     "BudgetConfig",
+    "BudgetForcingConfig",
     "BudgetExceededError",
     "EmbeddingConfigurationError",
     # Provider errors

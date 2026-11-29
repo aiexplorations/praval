@@ -32,11 +32,20 @@ and `praval.pursue`) on top of the v0.8.4 model runtime.
   (`Noul`, `Choice`, `Score`, `DecisionResult`, `JevDecisionAdapter`,
   `DecisionRuntime`) and `praval.eval` calibration metrics (`brier_score`,
   `expected_calibration_error`, `BrierScoreMetric`).
-- **Experimental objective loop `pursue()` (WP9):** `Agent.pursue()` /
-  `apursue()` and `praval.pursue()` / `apursue()` run a bounded
-  generate-check-feedback loop with an isolated transcript by default,
-  per-pursuit budgets, repeat detection, and built-in checks (`regex_check`,
-  `json_schema_check`, `function_check`, `agent_check`, `decide_check`).
+- **Experimental objective loop `pursue()` & budget forcing (WP9 + WP10):**
+  `Agent.pursue()` / `apursue()` and `praval.pursue()` / `apursue()` run a
+  bounded generate-check-feedback loop with an isolated transcript by default,
+  per-pursuit budgets, repeat detection, built-in checks (`regex_check`,
+  `json_schema_check`, `function_check`, `agent_check`, `decide_check`), and
+  native `BudgetForcingConfig` to close cut thinking phases and elicit final
+  answers.
+- **Reasoning text, streaming `reasoning_delta`, & early stop (WP10):**
+  `ModelResponse.reasoning` and `ModelResponse.truncated` across
+  OpenAI-compatible, Ollama native, Anthropic, and Gemini; interleaved
+  `ModelEvent(type="reasoning_delta")` in `stream()` / `astream()` (kept out of
+  history); early stream close (`close()` / `aclose()`) closing the HTTP stream
+  with `status="cancelled"` metering; and `provider_options={"empty_reply_retry": False}`
+  opt-out for callers managing thinking budgets directly.
 - **Memory backend contract & defect fixes (WP7-Part A):** Formal
   `MemoryBackend` Protocol + registry (`register_memory_backend`,
   `available_memory_backends`), shared knowledge loader, cross-backend contract

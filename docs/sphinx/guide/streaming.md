@@ -63,3 +63,16 @@ registered, pass `allowed_tool_names=[]`.
 If `response_schema` enables `validate_locally`, the runtime validates the answer
 before emitting `final` or committing it to history. Text deltas remain
 provisional until that final event; see {doc}`structured-outputs`.
+
+## Reasoning Deltas and Early Stop
+
+Thinking-capable providers emit `ModelEvent(type="reasoning_delta", delta=...)`
+in source order alongside content `delta` events, and join the full reasoning
+text into `final.response.reasoning` (while keeping reasoning out of
+`conversation_history`). Pass `stream_options={"reasoning": False}` to suppress
+`reasoning_delta` events while still populating `final.response.reasoning`.
+
+Closing a stream early (`stream.close()` or `await astream.aclose()`) closes
+the underlying provider HTTP stream, records the `ModelCall` with
+`status="cancelled"` and any usage reported so far, and leaves only the user
+turn in `conversation_history`.

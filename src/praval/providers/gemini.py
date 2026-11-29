@@ -122,13 +122,7 @@ class GeminiProvider:
         if function_calls:
             return self._runtime_tool_call_response(data, payload, function_calls)
 
-        return ModelResponse(
-            content=self._extract_text(data),
-            provider=self.provider_name,
-            model=self._model_name(),
-            raw=data,
-            usage=gemini_usage(data),
-        )
+        return self._model_response_from_gemini(data, self._model_name())
 
     def continue_with_tool_results(
         self,
@@ -175,12 +169,44 @@ class GeminiProvider:
         )
         if function_calls:
             return self._runtime_tool_call_response(data, payload, function_calls)
+        return self._model_response_from_gemini(data, self._model_name())
+
+    def _extract_reasoning(self, data: Dict[str, Any]) -> Optional[str]:
+        """Extract thought=True text parts from a Gemini response."""
+        parts: List[str] = []
+        for candidate in data.get("candidates", []) or []:
+            content = candidate.get("content") or {}
+            for part in content.get("parts", []) or []:
+                if isinstance(part, dict) and part.get("thought") is True:
+                    text = part.get("text")
+                    if isinstance(text, str) and text:
+                        parts.append(text)
+        return "\n\n".join(parts) if parts else None
+
+    def _extract_finish_reason(self, data: Dict[str, Any]) -> Optional[str]:
+        candidates = data.get("candidates", []) or []
+        if candidates and isinstance(candidates[0], dict):
+            reason = candidates[0].get("finishReason")
+            if isinstance(reason, str):
+                return reason
+        return None
+
+    def _model_response_from_gemini(
+        self, data: Dict[str, Any], model: str
+    ) -> ModelResponse:
+        reasoning = self._extract_reasoning(data)
+        metadata: Dict[str, Any] = {}
+        if reasoning is not None:
+            metadata["reasoning_kind"] = "summary"
         return ModelResponse(
             content=self._extract_text(data),
+            reasoning=reasoning,
             provider=self.provider_name,
-            model=self._model_name(),
+            model=model,
             raw=data,
             usage=gemini_usage(data),
+            finish_reason=self._extract_finish_reason(data),
+            metadata=metadata,
         )
 
     def stream(self, request: ModelRequest) -> Iterator[ModelEvent]:
@@ -520,7 +546,11 @@ class GeminiProvider:
             return ""
         content = candidates[0].get("content") or {}
         parts = content.get("parts") or []
-        return "".join(str(part.get("text", "")) for part in parts)
+        return "".join(
+            str(part.get("text", ""))
+            for part in parts
+            if isinstance(part, dict) and not part.get("thought")
+        )
 
     def _extract_function_calls(
         self,
@@ -879,13 +909,7 @@ class GeminiProvider:
         )
         if function_calls:
             return self._runtime_tool_call_response(data, payload, function_calls)
-        return ModelResponse(
-            content=self._extract_text(data),
-            provider=self.provider_name,
-            model=self._model_name(),
-            raw=data,
-            usage=gemini_usage(data),
-        )
+        return self._model_response_from_gemini(data, self._model_name())
 
     async def acontinue_with_tool_results(
         self,
@@ -928,13 +952,7 @@ class GeminiProvider:
         )
         if function_calls:
             return self._runtime_tool_call_response(data, payload, function_calls)
-        return ModelResponse(
-            content=self._extract_text(data),
-            provider=self.provider_name,
-            model=self._model_name(),
-            raw=data,
-            usage=gemini_usage(data),
-        )
+        return self._model_response_from_gemini(data, self._model_name())
 
     async def astream(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
         """Stream Gemini responses natively via aiohttp."""

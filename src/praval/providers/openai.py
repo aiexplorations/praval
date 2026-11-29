@@ -643,6 +643,8 @@ class OpenAIProvider:
     ) -> Dict[str, Any]:
         prepared = dict(params)
         enabled = prepared.pop("_praval_parameter_recovery", True)
+        for internal_key in [k for k in prepared if k.startswith("_praval_")]:
+            prepared.pop(internal_key, None)
         options = getattr(self.config, "provider_options", {}) or {}
         if enabled is not True or options.get("parameter_recovery", True) is not True:
             return prepared
@@ -723,6 +725,10 @@ class OpenAIProvider:
                             if observed.usage is not None:
                                 usage_response = observed
                             yield chunk
+                    except (GeneratorExit, asyncio.CancelledError):
+                        if report is not None:
+                            report.finish(usage_response, status="cancelled")
+                        raise
                     except BaseException:
                         if report is not None:
                             report.finish(usage_response, status="error")
@@ -751,6 +757,8 @@ class OpenAIProvider:
         call_params: Dict[str, Any],
         response: Any,
     ) -> Optional[Dict[str, Any]]:
+        if call_params.get("_praval_empty_reply_retry", True) is False:
+            return None
         model = str(call_params.get("model") or "")
         if not self._uses_max_completion_tokens(model):
             return None
@@ -871,12 +879,14 @@ class OpenAIProvider:
         call_params: Dict[str, Any],
     ) -> ModelResponse:
         content = ""
+        reasoning: Optional[str] = None
         tool_calls: List[ToolCall] = []
         assistant_tool_calls: List[Dict[str, Any]] = []
         choice = self._first_chat_choice(response)
         message = self._chat_choice_message(choice)
         if message is not None:
             content = self._extract_chat_message_text(message)
+            reasoning = self._extract_chat_reasoning(message)
             raw_tool_calls = self._event_value(message, "tool_calls", None) or []
             if not isinstance(raw_tool_calls, (list, tuple)):
                 raw_tool_calls = []
@@ -888,6 +898,8 @@ class OpenAIProvider:
             "openai_endpoint": "chat.completions",
             "assistant_tool_calls": assistant_tool_calls,
         }
+        if reasoning is not None:
+            metadata["reasoning_kind"] = "full"
         if assistant_tool_calls:
             # The cumulative transcript lets every continuation round resend
             # all earlier tool turns, not only the original request.
@@ -897,6 +909,7 @@ class OpenAIProvider:
             ]
         return ModelResponse(
             content=content,
+            reasoning=reasoning,
             provider=self.provider_name,
             model=call_params["model"],
             tool_calls=tool_calls,
@@ -905,6 +918,16 @@ class OpenAIProvider:
             finish_reason=self._chat_choice_finish_reason(response),
             metadata=metadata,
         )
+
+    def _extract_chat_reasoning(self, obj: Any) -> Optional[str]:
+        """Extract reasoning text from a Chat Completions message or delta."""
+        if obj is None:
+            return None
+        for field in ("reasoning_content", "reasoning"):
+            value = self._event_value(obj, field, None)
+            if isinstance(value, str) and value:
+                return value
+        return None
 
     def _chat_assistant_message(
         self,
@@ -1074,8 +1097,17 @@ class OpenAIProvider:
         if stream:
             call_params["stream"] = True
             if request.stream_options:
-                call_params["stream_options"] = request.stream_options
+                sdk_stream_opts = {
+                    k: v for k, v in request.stream_options.items() if k != "reasoning"
+                }
+                if sdk_stream_opts:
+                    call_params["stream_options"] = sdk_stream_opts
         self._apply_provider_options(call_params, request)
+        if "empty_reply_retry" in request.provider_options:
+            call_params["_praval_empty_reply_retry"] = bool(
+                request.provider_options["empty_reply_retry"]
+            )
+            call_params.pop("empty_reply_retry", None)
         self._apply_chat_completion_model_constraints(call_params)
         return call_params
 
@@ -1238,33 +1270,53 @@ class OpenAIProvider:
             stream=True,
         )
         chunks = self._stream_model_request("chat.completions", call_params)
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
         content_parts: List[str] = []
+        reasoning_parts: List[str] = []
         request_metadata: Dict[str, Any] = {}
         usage: Optional[Usage] = None
         finish_reason: Optional[str] = None
-        for chunk in chunks:
-            request_metadata.update(self._request_usage_response(chunk).metadata)
-            usage = self._extract_usage(chunk) or usage
-            choices = getattr(chunk, "choices", None) or []
-            if not choices and isinstance(chunk, dict):
-                choices = chunk.get("choices") or []
-            if not choices:
-                continue
-            choice = choices[0]
-            delta = self._event_value(choice, "delta", {})
-            text = self._event_value(delta, "content", None)
-            if text:
-                content_parts.append(str(text))
-                yield ModelEvent(type="delta", delta=str(text))
-            tool_call_deltas = self._event_value(delta, "tool_calls", None)
-            if tool_call_deltas:
-                yield ModelEvent(
-                    type="tool_call_delta",
-                    metadata={"delta": self._serialize_event_value(tool_call_deltas)},
+        try:
+            for chunk in chunks:
+                request_metadata.update(self._request_usage_response(chunk).metadata)
+                usage = self._extract_usage(chunk) or usage
+                choices = getattr(chunk, "choices", None) or []
+                if not choices and isinstance(chunk, dict):
+                    choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                delta = self._event_value(choice, "delta", {})
+                r_text = self._extract_chat_reasoning(delta)
+                if r_text:
+                    reasoning_parts.append(r_text)
+                    if emit_reasoning:
+                        yield ModelEvent(type="reasoning_delta", delta=r_text)
+                text = self._event_value(delta, "content", None)
+                if text:
+                    content_parts.append(str(text))
+                    yield ModelEvent(type="delta", delta=str(text))
+                tool_call_deltas = self._event_value(delta, "tool_calls", None)
+                if tool_call_deltas:
+                    yield ModelEvent(
+                        type="tool_call_delta",
+                        metadata={
+                            "delta": self._serialize_event_value(tool_call_deltas)
+                        },
+                    )
+                finish_reason = self._event_value(
+                    choice, "finish_reason", finish_reason
                 )
-            finish_reason = self._event_value(choice, "finish_reason", finish_reason)
+        finally:
+            close_chunks = getattr(chunks, "close", None)
+            if callable(close_chunks):
+                close_chunks()
+        reasoning_text = "".join(reasoning_parts) or None
+        if reasoning_text is not None:
+            request_metadata["reasoning_kind"] = "full"
         response = ModelResponse(
             content="".join(content_parts),
+            reasoning=reasoning_text,
             provider=self.provider_name,
             model=call_params["model"],
             usage=usage,
@@ -1884,13 +1936,20 @@ class OpenAIProvider:
     ) -> AsyncIterator[ModelEvent]:
         call_params = self._chat_completion_params(request, tools=tools)
         call_params["stream"] = True
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
         if request.stream_options:
-            call_params["stream_options"] = dict(request.stream_options)
+            sdk_stream_opts = {
+                k: v for k, v in request.stream_options.items() if k != "reasoning"
+            }
+            if sdk_stream_opts:
+                call_params["stream_options"] = sdk_stream_opts
         else:
             call_params.setdefault("stream_options", {"include_usage": True})
         prepared = self._model_request_params("chat.completions", call_params)
         content_parts: List[str] = []
+        reasoning_parts: List[str] = []
         usage: Optional[Usage] = None
+        finish_reason: Optional[str] = None
         stream = await self.async_client.chat.completions.create(**prepared)
         try:
             async for chunk in stream:
@@ -1900,11 +1959,20 @@ class OpenAIProvider:
                 choices = getattr(chunk, "choices", None) or []
                 if not choices:
                     continue
-                delta = getattr(choices[0], "delta", None)
+                choice = choices[0]
+                delta = getattr(choice, "delta", None)
+                r_text = self._extract_chat_reasoning(delta)
+                if r_text:
+                    reasoning_parts.append(r_text)
+                    if emit_reasoning:
+                        yield ModelEvent(type="reasoning_delta", delta=r_text)
                 text = getattr(delta, "content", None) if delta is not None else None
                 if text:
                     content_parts.append(str(text))
                     yield ModelEvent(type="delta", delta=str(text))
+                fr = self._event_value(choice, "finish_reason", None)
+                if fr is not None:
+                    finish_reason = str(fr)
         finally:
             close_fn = getattr(stream, "close", None) or getattr(stream, "aclose", None)
             if callable(close_fn):
@@ -1912,11 +1980,18 @@ class OpenAIProvider:
                 if inspect.isawaitable(closed):
                     await closed
 
+        reasoning_text = "".join(reasoning_parts) or None
+        metadata: Dict[str, Any] = {}
+        if reasoning_text is not None:
+            metadata["reasoning_kind"] = "full"
         final_response = ModelResponse(
             content="".join(content_parts),
+            reasoning=reasoning_text,
             provider=self.provider_name,
             model=call_params["model"],
             usage=usage,
+            finish_reason=finish_reason,
+            metadata=metadata,
         )
         if usage is not None:
             yield ModelEvent(type="usage", usage=usage)

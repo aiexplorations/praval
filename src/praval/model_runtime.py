@@ -1792,7 +1792,7 @@ class ModelRuntime:
                     yield held_error
                 call_scope.finish()
                 return
-            except asyncio.CancelledError:
+            except (GeneratorExit, asyncio.CancelledError):
                 call_scope.finish(status="cancelled")
                 raise
             except (InterventionRequired, HITLConfigurationError, BudgetExceededError):
@@ -1854,7 +1854,7 @@ class ModelRuntime:
                     yield held_error
                 call_scope.finish()
                 return
-            except asyncio.CancelledError:
+            except (GeneratorExit, asyncio.CancelledError):
                 call_scope.finish(status="cancelled")
                 raise
             except (InterventionRequired, HITLConfigurationError, BudgetExceededError):

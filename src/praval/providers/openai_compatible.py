@@ -103,6 +103,8 @@ class OpenAICompatibleProvider(OpenAIProvider):
         response: Any,
     ) -> Optional[Dict[str, Any]]:
         """Recover when a local thinking model exhausts max_tokens with empty text."""
+        if call_params.get("_praval_empty_reply_retry", True) is False:
+            return None
         finish_reason = self._chat_choice_finish_reason(response)
         if finish_reason != "length":
             return super()._empty_text_retry_params(call_params, response)
