@@ -109,7 +109,15 @@ no question left to pair it with.
 `max_history` limits the number of non-system messages kept. Trimming removes
 the oldest whole units, where a unit is a user message and everything up to the
 next user message, so an assistant tool turn is never separated from its tool
-results.
+results. System messages are always kept and do not count towards the limit.
+The newest unit is always kept, even when it alone exceeds the limit; with
+`max_history=0` the agent keeps its system messages and the current exchange
+only.
+
+With `persist_state=True`, an agent that has a `system_message` replaces the
+system messages in the loaded history with its own, placed first, so a changed
+`system_message` takes effect on restart and restarts never add copies. An agent
+without a `system_message` keeps the persisted ones.
 
 ## Durable Checkpoints
 
@@ -122,15 +130,44 @@ and on completion (`completed`). Resume with
 `agent.resume_from_checkpoint(run_id, checkpoint_hook=store)` or
 `await agent.aresume_from_checkpoint(...)` to restore provider transcripts,
 completed tool results, and `provider_options` without repeating completed tool
-calls. System messages are always kept and do not count towards the limit.
-The newest unit is always kept, even when it alone exceeds the limit; with
-`max_history=0` the agent keeps its system messages and the current exchange
-only.
+calls:
 
-With `persist_state=True`, an agent that has a `system_message` replaces the
-system messages in the loaded history with its own, placed first, so a changed
-`system_message` takes effect on restart and restarts never add copies. An agent
-without a `system_message` keeps the persisted ones.
+```python
+from praval import Agent, SQLiteCheckpointStore
+
+store = SQLiteCheckpointStore("checkpoints.db")
+agent = Agent("worker", provider="openai", model="gpt-5.4-mini")
+
+# Run with durable checkpoints keyed by run_id
+response = agent.generate(
+    "Fetch the latest status and summarize it.",
+    run_id="job-42",
+    checkpoint_hook=store,
+)
+
+# After a crash or restart, resume from the last persisted checkpoint
+resumed = agent.resume_from_checkpoint("job-42", checkpoint_hook=store)
+```
+
+## Reasoning Output and Truncation
+
+`ModelResponse` exposes two first-class fields for thinking-capable models:
+
+- `response.reasoning`: extracted provider reasoning text when available
+  (`reasoning_content` / `reasoning` on OpenAI-compatible and OpenRouter,
+  `thinking` on Ollama native, `thinking` blocks on Anthropic with
+  `metadata["reasoning_redacted"] = True` when redacted ciphertext is omitted,
+  and `thought=True` parts on Gemini excluded from `response.content`).
+- `response.truncated`: `True` whenever `finish_reason` indicates a length
+  limit (`length`, `max_tokens`, `MAX_TOKENS`), `False` otherwise.
+
+On local thinking models (`openai-compatible` and `ollama-native`), if a
+non-streaming call exhausts `max_tokens` during thinking and returns empty
+`content`, Praval automatically retries once with a bumped token budget and
+thinking disabled so the caller receives a final answer. Opt out per request
+with `provider_options={"empty_reply_retry": False}` when you want to inspect
+the raw truncated response or drive recovery yourself (for example with
+`BudgetForcingConfig` in {doc}`pursue`).
 
 ## Timeouts in Decorated Agents
 

@@ -117,3 +117,30 @@ model combinations:
 internal reasoning before emitting final content or JSON; allocate sufficient
 `max_tokens` (e.g. `>= 1024`) and enable `validate_locally=True` on
 `StructuredOutputConfig` to catch empty or truncated JSON early.
+
+## Thinking-Token Exhaustion Recovery
+
+Local thinking models on Ollama, oMLX, vLLM, and llama.cpp can exhaust
+`max_tokens` inside their reasoning trace and return `finish_reason="length"`
+with an empty `content` string. Praval handles this in two layers:
+
+- **Automatic one-shot recovery (non-streaming):** On `openai-compatible` and
+  `ollama-native` providers, when a response hits `finish_reason == "length"`
+  with empty `content` and no tool calls, Praval retries once with a bumped
+  `max_tokens` and thinking disabled (`chat_template_kwargs.enable_thinking=False`
+  on OpenAI-compatible servers; `think=False` on `ollama-native`). Opt out per
+  request with `provider_options={"empty_reply_retry": False}` if you prefer to
+  inspect `response.truncated` and `response.reasoning` directly.
+- **Explicit thinking control on `ollama-native`:** Pass
+  `provider_options={"think": False}` to disable thinking on Ollama's native
+  `/api/chat` endpoint for latency-sensitive or small-budget calls.
+- **Budget forcing in `pursue()`:** Pass `budget_forcing=BudgetForcingConfig(...)`
+  to `agent.pursue()` / `pursue()` to close a cut thinking phase and elicit a
+  bounded final answer within the same attempt. See {doc}`pursue`.
+
+Live `pursue()` certification (`examples/certification/live_pursue.py`,
+evidence in `evidence/v085-pursue.json`) passed with zero empty
+thinking-exhaustion failures across `Qwen3.5-2B-MLX-4bit`,
+`Qwen3.5-9B-MLX-4bit`, `LFM2.5-1.2B-Instruct-MLX-8bit`,
+`GLM-4.7-Flash-MLX-4bit` (oMLX), `qwen3.5:2b` (`ollama-native`), and
+`command-a-03-2025` (`cohere`).
