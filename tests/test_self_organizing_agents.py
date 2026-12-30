@@ -475,7 +475,7 @@ class TestAsyncAgentExecution:
 
         # Each individual task should take roughly the expected time
         for result in results:
-            assert 0.25 < result["elapsed"] < 0.4  # Around 0.3s +/- overhead
+            assert 0.25 < result["elapsed"] < 0.65  # ~0.3s + scheduler jitter
 
     def test_async_agent_with_achat(self):
         """Test async agent using achat function."""

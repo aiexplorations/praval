@@ -401,3 +401,34 @@ def test_timeout_is_reported_as_a_sanitized_failure(tmp_path):
     assert result.returncode == 75
     assert result.failure_reason == "timeout"
     assert "before-timeout" in result.stdout
+
+
+def test_manifest_inventory_allows_dot_prefixed_ancestor_directory(tmp_path):
+    """Dot-prefixed workspace ancestors (e.g. ~/.jenkins/workspace) must work."""
+    examples = tmp_path / ".jenkins" / "workspace" / "examples"
+    examples.mkdir(parents=True)
+    (examples / "sample.py").write_text("print('ok')\n", encoding="utf-8")
+    hidden = examples / ".hidden"
+    hidden.mkdir()
+    (hidden / "ignored.py").write_text("print('ignore')\n", encoding="utf-8")
+    manifest_path = examples / "manifest.toml"
+    manifest_path.write_text(
+        """
+schema_version = 1
+
+[coverage]
+stable_features = ["core"]
+
+[[demo]]
+id = "sample"
+path = "sample.py"
+features = ["core"]
+modes = ["offline"]
+execution = "run"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    manifest = load_manifest(manifest_path)
+    assert [demo.path.as_posix() for demo in manifest.demos] == ["sample.py"]

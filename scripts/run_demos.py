@@ -259,8 +259,11 @@ def validate_manifest_inventory(manifest: DemoManifest) -> None:
     discovered = {
         path.relative_to(manifest.examples_dir).as_posix()
         for path in manifest.examples_dir.rglob("*.py")
-        if "__pycache__" not in path.parts
-        and not any(part.startswith(".") for part in path.parts)
+        if "__pycache__" not in path.relative_to(manifest.examples_dir).parts
+        and not any(
+            part.startswith(".")
+            for part in path.relative_to(manifest.examples_dir).parts
+        )
         and path.relative_to(manifest.examples_dir).as_posix()
         not in NON_DEMO_EXAMPLE_FILES
     }
