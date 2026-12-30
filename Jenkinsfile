@@ -91,9 +91,14 @@ pipeline {
                 sh '''#!/usr/bin/env bash
 set -euo pipefail
 
-PY="${PYTHON_BIN}"
+PY="${PYTHON_BIN:-python3.13}"
 if ! command -v "$PY" >/dev/null 2>&1; then
-    PY="python3"
+    for candidate in python3.13 python3.12 python3.11 python3.10 python3; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            PY="$candidate"
+            break
+        fi
+    done
 fi
 echo "Using host interpreter: $(command -v "$PY") ($("$PY" --version))"
 
@@ -196,7 +201,7 @@ pytest tests/mcp/ -v --junitxml=evidence/junit-mcp.xml
             }
             steps {
                 script {
-                    def versions = params.PYTHON_MATRIX_VERSIONS.trim().split(/\s+/)
+                    def versions = (params.PYTHON_MATRIX_VERSIONS ?: '3.10 3.11 3.12 3.13 3.14').trim().split(/\s+/)
                     def matrixBranches = [:]
                     for (def ver : versions) {
                         def pyVer = ver
@@ -273,6 +278,7 @@ python scripts/build_exact_wheel_docs.py \
   --dist dist \
   --output documentation-artifact \
   --commit "$GIT_SHA"
+tar -czf evidence/praval-docs-artifact.tar.gz -C documentation-artifact .
 '''
                     }
                 }
@@ -373,14 +379,16 @@ python scripts/run_notebooks.py \
                     def runCert = {
                         sh '''#!/usr/bin/env bash
 set -euo pipefail
-if ! curl -fsS --max-time 5 "${OLLAMA_BASE_URL%/}/api/version" >/dev/null; then
-    echo "Ollama not reachable at ${OLLAMA_BASE_URL}; skipping local-model certification."
+OLLAMA_URL="${OLLAMA_BASE_URL:-http://127.0.0.1:11434}"
+MODELS_VAL="${OLLAMA_MODELS:-qwen3.5:2b qwen3.5:4b}"
+if ! curl -fsS --max-time 5 "${OLLAMA_URL%/}/api/version" >/dev/null; then
+    echo "Ollama not reachable at ${OLLAMA_URL}; skipping local-model certification."
     exit 0
 fi
 
 ARGS=(
-  --base-url "${OLLAMA_BASE_URL}"
-  --models ${OLLAMA_MODELS}
+  --base-url "${OLLAMA_URL}"
+  --models ${MODELS_VAL}
   --json-out evidence/local-model-certification.json
 )
 if [[ -n "${OMLX_URL:-}" && -n "${OMLX_MODELS:-}" ]]; then
@@ -517,7 +525,7 @@ gh release create "$TAG" \
         always {
             junit allowEmptyResults: true, testResults: 'evidence/junit*.xml'
             archiveArtifacts(
-                artifacts: 'dist/*.whl, evidence/SHA256SUMS, evidence/build-manifest.json, evidence/api-coverage.json, evidence/coverage.json, evidence/local-model-certification.json, evidence/demo-results/**, evidence/notebook-results/**, documentation-artifact/documentation-manifest.json',
+                artifacts: 'dist/*.whl, evidence/SHA256SUMS, evidence/build-manifest.json, evidence/api-coverage.json, evidence/coverage.json, evidence/local-model-certification.json, evidence/demo-results/**, evidence/notebook-results/**, evidence/praval-docs-artifact.tar.gz, documentation-artifact/documentation-manifest.json',
                 allowEmptyArchive: true,
                 fingerprint: true
             )
