@@ -121,7 +121,11 @@ def test_agent_request_failure_isolated_from_side_effects(
     agent.tools["write"] = {"function": write}
     recorder = Recorder()
     recovered = retryable(error) and retries > 0
-    operation = "invoke" if phase == "initial" else "continue"
+    operation = (
+        "stream"
+        if phase == "initial" and mode in {"stream", "astream"}
+        else ("invoke" if phase == "initial" else "continue")
+    )
     try:
         with use_observation_recorder(recorder):
             if recovered:

@@ -32,8 +32,26 @@ class ResponsesHarness(OpenAIHarness):
 
     def build(self, monkeypatch):
         provider = super().build(monkeypatch)
-        provider.client.responses.create.side_effect = self.respond
+        provider.client.responses.create.side_effect = self._responses_respond
         return provider
+
+    def _responses_respond(self, **params):
+        result = self.respond(**params)
+        if not params.get("stream"):
+            return result
+        events = []
+        if getattr(result, "output_text", None):
+            events.append(
+                {
+                    "type": "response.output_text.delta",
+                    "delta": result.output_text,
+                }
+            )
+        for item in getattr(result, "output", None) or []:
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                events.append({"type": "response.output_item.done", "item": item})
+        events.append({"type": "response.completed", "response": result})
+        return iter(events)
 
     def tool_turn(self, calls):
         return SimpleNamespace(

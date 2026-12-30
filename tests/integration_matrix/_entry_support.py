@@ -80,15 +80,24 @@ class ResponsesHarness(OpenAIHarness):
         result = super().respond(**params)
         self.server[result["id"]] = {"request": copy.deepcopy(params), "reply": result}
         if params.get("stream"):
-            return iter(
-                [
+            events: List[Dict[str, Any]] = []
+            if result.get("output_text"):
+                events.append(
                     {
                         "type": "response.output_text.delta",
                         "delta": result["output_text"],
-                    },
-                    {"type": "response.completed", "response": result},
-                ]
-            )
+                    }
+                )
+            for item in result.get("output") or []:
+                if isinstance(item, dict) and item.get("type") == "function_call":
+                    events.append(
+                        {
+                            "type": "response.output_item.done",
+                            "item": item,
+                        }
+                    )
+            events.append({"type": "response.completed", "response": result})
+            return iter(events)
         return result
 
     def transcript(self, request: Dict[str, Any]) -> List[Entry]:
@@ -129,18 +138,50 @@ def build_provider(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> Any:
     if isinstance(harness, AnthropicHarness):
         # Force the adapter's SDK create(stream=True) path.
         provider.client.messages.stream = None
-        provider.client.messages.create.side_effect = lambda **params: (
-            iter(
-                [
-                    {
-                        "type": "content_block_delta",
-                        "delta": {"text": harness.respond(**params).content[0]["text"]},
-                    }
-                ]
-            )
-            if params.get("stream")
-            else harness.respond(**params)
-        )
+
+        def _anthropic_respond(**params: Any) -> Any:
+            response = harness.respond(**params)
+            if not params.get("stream"):
+                return response
+            events: List[Dict[str, Any]] = []
+            for idx, block in enumerate(response.content):
+                if block.get("type") == "text":
+                    events.append(
+                        {
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": {"type": "text_delta", "text": block["text"]},
+                        }
+                    )
+                elif block.get("type") == "tool_use":
+                    events.append(
+                        {
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": block["id"],
+                                "name": block["name"],
+                                "input": {},
+                            },
+                        }
+                    )
+                    events.append(
+                        {
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": json.dumps(block.get("input") or {}),
+                            },
+                        }
+                    )
+            resp_usage = getattr(response, "usage", None)
+            if resp_usage is not None:
+                events.append({"type": "message_delta", "usage": resp_usage})
+            return iter(events)
+
+        provider.client.messages.create.side_effect = _anthropic_respond
     elif isinstance(harness, GeminiHarness):
         monkeypatch.setattr(
             provider,
@@ -154,18 +195,44 @@ def build_provider(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> Any:
         def respond(**params: Any) -> Any:
             response = harness.respond(**params)
             if params.get("stream"):
+                msg = response.choices[0].message
+                delta: Dict[str, Any] = {}
+                if getattr(msg, "content", None):
+                    delta["content"] = msg.content
+                raw_tool_calls = getattr(msg, "tool_calls", None) or []
+                if raw_tool_calls:
+                    delta["tool_calls"] = [
+                        {
+                            "index": idx,
+                            "id": (tc["id"] if isinstance(tc, dict) else tc.id),
+                            "type": "function",
+                            "function": {
+                                "name": (
+                                    tc["function"]["name"]
+                                    if isinstance(tc, dict)
+                                    else tc.function.name
+                                ),
+                                "arguments": (
+                                    tc["function"]["arguments"]
+                                    if isinstance(tc, dict)
+                                    else tc.function.arguments
+                                ),
+                            },
+                        }
+                        for idx, tc in enumerate(raw_tool_calls)
+                    ]
+                finish_reason = "tool_calls" if raw_tool_calls else "stop"
+                resp_usage = getattr(response, "usage", None)
                 return iter(
                     [
                         SimpleNamespace(
                             choices=[
                                 SimpleNamespace(
-                                    delta={
-                                        "content": response.choices[0].message.content
-                                    },
-                                    finish_reason="stop",
+                                    delta=delta,
+                                    finish_reason=finish_reason,
                                 )
                             ],
-                            usage=None,
+                            usage=resp_usage,
                         )
                     ]
                 )

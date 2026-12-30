@@ -12,6 +12,7 @@ from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
 import aiohttp
 
+from .._stream_helpers import ThinkTagSplitter
 from ..core.exceptions import ProviderError
 from ..models import (
     ModelEvent,
@@ -151,6 +152,7 @@ class OllamaNativeProvider(OpenAICompatibleProvider):
         chat_completions=True,
         streaming=True,
         native_streaming=True,
+        tool_streaming=True,
         local=True,
         tools=True,
         structured_outputs=True,
@@ -492,14 +494,19 @@ class OllamaNativeProvider(OpenAICompatibleProvider):
         request: ModelRequest,
         tools: Optional[List[Dict[str, Any]]] = None,
         context_tokens: int = 4096,
+        messages_override: Optional[List[Dict[str, Any]]] = None,
     ) -> Iterator[ModelEvent]:
         """Stream from Ollama native /api/chat endpoint."""
         timeout = float(getattr(self.config, "timeout", None) or 60)
 
-        messages = [
-            self._format_message_for_ollama_native(message)
-            for message in request.messages
-        ]
+        messages = (
+            list(messages_override)
+            if messages_override is not None
+            else [
+                self._format_message_for_ollama_native(message)
+                for message in request.messages
+            ]
+        )
 
         payload: Dict[str, Any] = {
             "model": request.model or self._model_name(),
@@ -527,7 +534,11 @@ class OllamaNativeProvider(OpenAICompatibleProvider):
                 request.response_schema
             )
 
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
         content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        saw_native_thinking = False
+        think_splitter = ThinkTagSplitter()
         tool_calls: List[Dict[str, Any]] = []
         usage: Optional[Usage] = None
         finish_reason: Optional[str] = None
@@ -550,63 +561,159 @@ class OllamaNativeProvider(OpenAICompatibleProvider):
                 continue
 
             message = chunk.get("message", {})
+            thinking_delta = message.get("thinking")
+            if isinstance(thinking_delta, str) and thinking_delta:
+                saw_native_thinking = True
+                reasoning_parts.append(thinking_delta)
+                if emit_reasoning:
+                    yield ModelEvent(type="reasoning_delta", delta=thinking_delta)
             delta_content = message.get("content", "")
             if delta_content:
-                content_parts.append(delta_content)
-                yield ModelEvent(type="delta", delta=delta_content)
+                if not saw_native_thinking:
+                    for kind, fragment in think_splitter.feed(str(delta_content)):
+                        if kind == "reasoning":
+                            reasoning_parts.append(fragment)
+                            if emit_reasoning:
+                                yield ModelEvent(type="reasoning_delta", delta=fragment)
+                        else:
+                            content_parts.append(fragment)
+                            yield ModelEvent(type="delta", delta=fragment)
+                else:
+                    content_parts.append(str(delta_content))
+                    yield ModelEvent(type="delta", delta=str(delta_content))
 
             if chunk.get("done"):
                 finish_reason = chunk.get("done_reason")
                 stats = chunk.get("stats", {})
-                if stats:
-                    prompt_tokens = stats.get("prompt_eval_count")
-                    completion_tokens = stats.get("eval_count")
-                    if prompt_tokens is not None or completion_tokens is not None:
-                        usage = Usage(
-                            input_tokens=prompt_tokens or 0,
-                            output_tokens=completion_tokens or 0,
-                            total_tokens=(
-                                (prompt_tokens or 0) + (completion_tokens or 0)
-                            ),
-                        )
+                prompt_tokens = (
+                    stats.get("prompt_eval_count")
+                    if stats
+                    else chunk.get("prompt_eval_count")
+                )
+                completion_tokens = (
+                    stats.get("eval_count") if stats else chunk.get("eval_count")
+                )
+                if prompt_tokens is not None or completion_tokens is not None:
+                    usage = Usage(
+                        input_tokens=prompt_tokens or 0,
+                        output_tokens=completion_tokens or 0,
+                        total_tokens=((prompt_tokens or 0) + (completion_tokens or 0)),
+                    )
 
             raw_tool_calls = message.get("tool_calls", [])
             if raw_tool_calls:
                 for tc in raw_tool_calls:
                     tool_calls.append(tc)
 
+        for kind, fragment in think_splitter.flush():
+            if kind == "reasoning":
+                reasoning_parts.append(fragment)
+                if emit_reasoning:
+                    yield ModelEvent(type="reasoning_delta", delta=fragment)
+            else:
+                content_parts.append(fragment)
+                yield ModelEvent(type="delta", delta=fragment)
+
         final_tool_calls: List[ToolCall] = []
-        for tc in tool_calls:
+        for idx, tc in enumerate(tool_calls):
             func = tc.get("function", {})
             final_tool_calls.append(
                 ToolCall(
-                    id=tc.get("id", ""),
+                    id=tc.get("id") or f"ollama-call-{idx}",
                     name=func.get("name", ""),
                     arguments=func.get("arguments", {}),
                     raw=tc,
                 )
             )
 
+        reasoning_text = "".join(reasoning_parts) or None
+        meta: Dict[str, Any] = {
+            "openai_endpoint": "chat.completions",
+            "assistant_tool_calls": tool_calls,
+            "ollama_native": True,
+            "ollama_context_tokens": payload.get("options", {}).get("num_ctx"),
+            "ollama_native_messages": list(payload.get("messages") or []),
+        }
+        if reasoning_text is not None:
+            meta["reasoning_kind"] = "full"
         final_response = ModelResponse(
             content="".join(content_parts),
+            reasoning=reasoning_text,
             provider="ollama-native",
             model=payload.get("model", "local-model"),
             tool_calls=final_tool_calls if final_tool_calls else [],
             raw=last_chunk,
             usage=usage,
             finish_reason=finish_reason,
-            metadata={
-                "openai_endpoint": "chat.completions",
-                "assistant_tool_calls": tool_calls,
-                "ollama_native": True,
-                "ollama_context_tokens": payload.get("options", {}).get("num_ctx"),
-                "ollama_native_messages": list(payload.get("messages") or []),
-            },
+            metadata=meta,
         )
 
         if usage:
             yield ModelEvent(type="usage", usage=usage)
         yield ModelEvent(type="final", response=final_response, usage=usage)
+
+    def _build_native_continuation_messages(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        results: List[Any],
+    ) -> List[Dict[str, Any]]:
+        prior_messages = response.metadata.get("ollama_native_messages")
+        if isinstance(prior_messages, list) and prior_messages:
+            messages = list(prior_messages)
+        else:
+            messages = [
+                self._format_message_for_ollama_native(message)
+                for message in request.messages
+            ]
+        assistant_msg: Dict[str, Any] = {
+            "role": "assistant",
+            "content": response.content or "",
+        }
+        if response.tool_calls:
+            assistant_msg["tool_calls"] = [
+                {
+                    "function": {
+                        "name": tc.name,
+                        "arguments": (
+                            tc.arguments if isinstance(tc.arguments, dict) else {}
+                        ),
+                    }
+                }
+                for tc in response.tool_calls
+            ]
+        messages.append(assistant_msg)
+        for result in results:
+            messages.append(
+                {
+                    "role": "tool",
+                    "content": str(getattr(result, "content", result)),
+                    "tool_name": str(getattr(result, "name", "")),
+                }
+            )
+        return messages
+
+    def stream_continue_with_tool_results(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        results: List[Any],
+    ) -> Iterator[ModelEvent]:
+        """Stream an Ollama native continuation round retaining ``num_ctx``."""
+        context_tokens = self._get_context_tokens(request) or response.metadata.get(
+            "ollama_context_tokens"
+        )
+        if context_tokens is None:
+            yield from super().stream_continue_with_tool_results(
+                request, response, results
+            )
+            return
+        messages = self._build_native_continuation_messages(request, response, results)
+        yield from self._stream_native_chat(
+            request,
+            context_tokens=int(context_tokens),
+            messages_override=messages,
+        )
 
     def _build_native_chat_payload(
         self,
@@ -763,22 +870,25 @@ class OllamaNativeProvider(OpenAICompatibleProvider):
             self.continue_with_tool_results, request, response, results
         )
 
-    async def astream(
+    async def _astream_native_chat(
         self,
         request: ModelRequest,
+        *,
         tools: Optional[List[Dict[str, Any]]] = None,
+        context_tokens: int = 4096,
+        messages_override: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncIterator[ModelEvent]:
-        """Stream Ollama native /api/chat asynchronously with ``num_ctx``."""
-        context_tokens = self._get_context_tokens(request)
-        if context_tokens is None:
-            async for event in super().astream(request, tools=tools):
-                yield event
-            return
         payload = self._build_native_chat_payload(
             request, tools=tools, context_tokens=context_tokens, stream=True
         )
+        if messages_override is not None:
+            payload["messages"] = list(messages_override)
         timeout = float(request.timeout or getattr(self.config, "timeout", None) or 60)
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
         content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        saw_native_thinking = False
+        think_splitter = ThinkTagSplitter()
         tool_calls: List[Dict[str, Any]] = []
         usage: Optional[Usage] = None
         finish_reason: Optional[str] = None
@@ -791,10 +901,26 @@ class OllamaNativeProvider(OpenAICompatibleProvider):
         ):
             last_chunk = chunk
             message = chunk.get("message", {})
+            thinking_delta = message.get("thinking")
+            if isinstance(thinking_delta, str) and thinking_delta:
+                saw_native_thinking = True
+                reasoning_parts.append(thinking_delta)
+                if emit_reasoning:
+                    yield ModelEvent(type="reasoning_delta", delta=thinking_delta)
             delta = message.get("content", "")
             if delta:
-                content_parts.append(str(delta))
-                yield ModelEvent(type="delta", delta=str(delta))
+                if not saw_native_thinking:
+                    for kind, fragment in think_splitter.feed(str(delta)):
+                        if kind == "reasoning":
+                            reasoning_parts.append(fragment)
+                            if emit_reasoning:
+                                yield ModelEvent(type="reasoning_delta", delta=fragment)
+                        else:
+                            content_parts.append(fragment)
+                            yield ModelEvent(type="delta", delta=fragment)
+                else:
+                    content_parts.append(str(delta))
+                    yield ModelEvent(type="delta", delta=str(delta))
             if chunk.get("done"):
                 finish_reason = chunk.get("done_reason") or "stop"
                 prompt_tokens = chunk.get("prompt_eval_count")
@@ -808,30 +934,84 @@ class OllamaNativeProvider(OpenAICompatibleProvider):
             raw_tool_calls = message.get("tool_calls", [])
             if raw_tool_calls:
                 tool_calls.extend(raw_tool_calls)
+        for kind, fragment in think_splitter.flush():
+            if kind == "reasoning":
+                reasoning_parts.append(fragment)
+                if emit_reasoning:
+                    yield ModelEvent(type="reasoning_delta", delta=fragment)
+            else:
+                content_parts.append(fragment)
+                yield ModelEvent(type="delta", delta=fragment)
         final_tool_calls = [
             ToolCall(
-                id=tc.get("id", ""),
+                id=tc.get("id") or f"ollama-call-{idx}",
                 name=tc.get("function", {}).get("name", ""),
                 arguments=tc.get("function", {}).get("arguments", {}),
                 raw=tc,
             )
-            for tc in tool_calls
+            for idx, tc in enumerate(tool_calls)
         ]
+        reasoning_text = "".join(reasoning_parts) or None
+        meta: Dict[str, Any] = {
+            "openai_endpoint": "chat.completions",
+            "assistant_tool_calls": tool_calls,
+            "ollama_native": True,
+            "ollama_context_tokens": context_tokens,
+            "ollama_native_messages": list(payload.get("messages") or []),
+        }
+        if reasoning_text is not None:
+            meta["reasoning_kind"] = "full"
         final_response = ModelResponse(
             content="".join(content_parts),
+            reasoning=reasoning_text,
             provider="ollama-native",
             model=payload.get("model", "local-model"),
             tool_calls=final_tool_calls,
             raw=last_chunk,
             usage=usage,
             finish_reason=finish_reason,
-            metadata={
-                "openai_endpoint": "chat.completions",
-                "assistant_tool_calls": tool_calls,
-                "ollama_native": True,
-                "ollama_context_tokens": context_tokens,
-            },
+            metadata=meta,
         )
         if usage:
             yield ModelEvent(type="usage", usage=usage)
         yield ModelEvent(type="final", response=final_response, usage=usage)
+
+    async def astream(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        """Stream Ollama native /api/chat asynchronously with ``num_ctx``."""
+        context_tokens = self._get_context_tokens(request)
+        if context_tokens is None:
+            async for event in super().astream(request, tools=tools):
+                yield event
+            return
+        async for event in self._astream_native_chat(
+            request, tools=tools, context_tokens=context_tokens
+        ):
+            yield event
+
+    async def astream_continue_with_tool_results(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        results: List[Any],
+    ) -> AsyncIterator[ModelEvent]:
+        """Asynchronously stream an Ollama native tool continuation round."""
+        context_tokens = self._get_context_tokens(request) or response.metadata.get(
+            "ollama_context_tokens"
+        )
+        if context_tokens is None:
+            async for event in super().astream_continue_with_tool_results(
+                request, response, results
+            ):
+                yield event
+            return
+        messages = self._build_native_continuation_messages(request, response, results)
+        async for event in self._astream_native_chat(
+            request,
+            context_tokens=int(context_tokens),
+            messages_override=messages,
+        ):
+            yield event

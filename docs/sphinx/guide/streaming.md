@@ -50,10 +50,42 @@ implement streaming, the runtime raises a provider error before execution.
 Fallback streaming is allowed only for providers that explicitly describe
 streaming as non-native or emulated.
 
-When a request offers client tools, `stream()` and `astream()` emit live
-execution events as each round progresses: `round_start`, per-round `delta`
-text, `tool_call` before each handler executes, `tool_result` immediately after
-each handler completes, per-round `usage`, and `final` once the tool loop ends.
+When a request offers client tools, `stream()` and `astream()` run a native
+per-round streaming tool loop whenever the provider supports native streaming
+(OpenAI Chat Completions and Responses, OpenAI-compatible servers, OpenRouter,
+Anthropic, Gemini, and Ollama native), emitting live events as tokens and tool
+calls arrive:
+
+- `round_start` (`metadata={"round_index": n}`): emitted before each round.
+- `reasoning_delta` (`delta=...`, `metadata={"round_index": n}`): streamed from
+  provider reasoning fields (`reasoning_content`, `reasoning`, Anthropic
+  `thinking_delta`, Gemini `thought` parts, Ollama `thinking`) or inline
+  `<think>...</think>` blocks.
+- `delta` (`delta=...`, `metadata={"round_index": n}`): streamed token by token
+  as the provider produces text. Text streamed in a round that ends in tool
+  calls is interim progress, not the final answer.
+- `usage` (`usage=...`, `metadata={"round_index": n}`): reported per round and
+  summed across all rounds on `final.usage` and `final.response.usage`.
+- `round_end` (`metadata={"round_index": n, "has_tool_calls": bool,
+  "tool_call_count": int}`): emitted when the model finishes generating a
+  round so consumers can distinguish interim tool-round text
+  (`has_tool_calls=True`) from the final answer (`has_tool_calls=False`).
+- `tool_call` (`tool_call=ToolCall`, `metadata={"round_index": n}`): emitted
+  for each assembled tool call before its handler runs.
+- `tool_result` (`tool_result=ToolResult`, `metadata={"round_index": n,
+  "tool_call_id": ..., "name": ..., "ok": bool, "is_error": bool,
+  "duration_ms": float, "summary": str}`): emitted immediately after each
+  handler completes.
+- `final` (`response=ModelResponse`, `usage=Usage`): emitted once a round ends
+  without tool calls and passes local structured-output validation.
+
+Each round executes inside its own OpenTelemetry `provider.stream` /
+`provider.continue` span tagged with `praval.round_index`. Retries apply to a
+round only before its first `delta` or `reasoning_delta` is yielded; once text
+has reached the consumer, mid-stream failures raise a mapped `ProviderError`
+without retrying or duplicating output. Exceeding `max_tool_rounds` raises
+`ToolRoundLimitError`, matching `generate()` and `agenerate()`.
+
 Only `final.response.content` enters conversation history, matching `generate()`
 and `agenerate()`. Tools declared with `parallel_safe=True` (via `@tool` or
 `@agent.tool(parallel_safe=True)`) execute concurrently within a round while
@@ -67,10 +99,13 @@ provisional until that final event; see {doc}`structured-outputs`.
 ## Reasoning Deltas and Early Stop
 
 Thinking-capable providers emit `ModelEvent(type="reasoning_delta", delta=...)`
-in source order alongside content `delta` events, and join the full reasoning
-text into `final.response.reasoning` (while keeping reasoning out of
-`conversation_history`). Pass `stream_options={"reasoning": False}` to suppress
-`reasoning_delta` events while still populating `final.response.reasoning`.
+in source order alongside content `delta` events — from native reasoning fields
+(`reasoning_content`, `reasoning`, Anthropic `thinking`, Gemini `thought`,
+Ollama `thinking`) as well as inline `<think>...</think>` blocks — and join the
+full reasoning text into `final.response.reasoning` (while keeping reasoning
+out of `conversation_history`). Pass `stream_options={"reasoning": False}` to
+suppress `reasoning_delta` events while still populating
+`final.response.reasoning`.
 
 Closing a stream early (`stream.close()` or `await astream.aclose()`) closes
 the underlying provider HTTP stream, records the `ModelCall` with

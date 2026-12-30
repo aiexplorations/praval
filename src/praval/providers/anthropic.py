@@ -7,6 +7,7 @@ Messages API with support for conversation history and system messages.
 
 import asyncio
 import inspect
+import json
 import os
 import re
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Tuple
@@ -303,6 +304,33 @@ class AnthropicProvider:
         continued = self.client.messages.create(**call_params)
         return self._messages_model_response(continued, call_params)
 
+    def _build_continuation_messages(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        tool_results: List[ToolResult],
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        assistant_content = response.metadata.get("anthropic_assistant_content")
+        call_params = self._messages_params(request)
+        transcript = response.metadata.get("anthropic_messages")
+        if isinstance(transcript, list) and transcript:
+            messages = list(transcript)
+        elif isinstance(assistant_content, list):
+            messages = list(call_params["messages"])
+            messages.append({"role": "assistant", "content": assistant_content})
+        else:
+            raise ProviderError("Anthropic tool continuation state is missing")
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    self._anthropic_tool_result(result) for result in tool_results
+                ],
+            }
+        )
+        call_params["messages"] = messages
+        return call_params, messages
+
     def stream(
         self,
         request: ModelRequest,
@@ -310,13 +338,45 @@ class AnthropicProvider:
     ) -> Iterator[ModelEvent]:
         """Stream Anthropic messages as provider-neutral events."""
         call_params = self._messages_params(request, tools=tools)
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
         try:
             stream_factory = getattr(self.client.messages, "stream", None)
             if callable(stream_factory):
-                yield from self._stream_messages_context(stream_factory, call_params)
+                yield from self._stream_messages_context(
+                    stream_factory, call_params, emit_reasoning=emit_reasoning
+                )
                 return
             call_params["stream"] = True
-            yield from self._stream_messages_create(call_params)
+            yield from self._stream_messages_create(
+                call_params, emit_reasoning=emit_reasoning
+            )
+        except Exception as e:
+            message = self._redact(str(e))
+            yield ModelEvent(type="error", metadata={"message": message})
+            raise self._mapped_error(e, f"Anthropic streaming error: {message}") from e
+
+    def stream_continue_with_tool_results(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        tool_results: List[ToolResult],
+    ) -> Iterator[ModelEvent]:
+        """Stream an Anthropic continuation round after executing tools."""
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
+        try:
+            call_params, _ = self._build_continuation_messages(
+                request, response, tool_results
+            )
+            stream_factory = getattr(self.client.messages, "stream", None)
+            if callable(stream_factory):
+                yield from self._stream_messages_context(
+                    stream_factory, call_params, emit_reasoning=emit_reasoning
+                )
+                return
+            call_params["stream"] = True
+            yield from self._stream_messages_create(
+                call_params, emit_reasoning=emit_reasoning
+            )
         except Exception as e:
             message = self._redact(str(e))
             yield ModelEvent(type="error", metadata={"message": message})
@@ -521,27 +581,84 @@ class AnthropicProvider:
         self,
         stream_factory: Any,
         call_params: Dict[str, Any],
+        *,
+        emit_reasoning: bool = True,
     ) -> Iterator[ModelEvent]:
         content_parts: List[str] = []
+        reasoning_parts: List[str] = []
         final_message: Any = None
         with stream_factory(**call_params) as stream:
-            for text in getattr(stream, "text_stream", []):
-                if text:
-                    content_parts.append(str(text))
-                    yield ModelEvent(type="delta", delta=str(text))
+            if hasattr(stream, "__iter__"):
+                for event in stream:
+                    event_type = str(self._event_value(event, "type", ""))
+                    if event_type == "content_block_delta":
+                        delta = self._event_value(event, "delta", event)
+                        delta_type = str(self._event_value(delta, "type", ""))
+                        if delta_type == "thinking_delta":
+                            thinking = self._event_value(delta, "thinking", "")
+                            if thinking:
+                                reasoning_parts.append(str(thinking))
+                                if emit_reasoning:
+                                    yield ModelEvent(
+                                        type="reasoning_delta", delta=str(thinking)
+                                    )
+                        elif delta_type == "input_json_delta":
+                            partial = self._event_value(delta, "partial_json", "")
+                            if partial:
+                                yield ModelEvent(
+                                    type="tool_call_delta",
+                                    metadata={
+                                        "delta": str(partial),
+                                        "index": self._event_value(event, "index", 0),
+                                    },
+                                )
+                        else:
+                            text = self._event_value(delta, "text", "")
+                            if text:
+                                content_parts.append(str(text))
+                                yield ModelEvent(type="delta", delta=str(text))
+                    elif event_type == "text":
+                        text = self._event_value(event, "text", "")
+                        if text:
+                            content_parts.append(str(text))
+                            yield ModelEvent(type="delta", delta=str(text))
+                    elif event_type == "thinking":
+                        thinking = self._event_value(event, "thinking", "")
+                        if thinking:
+                            reasoning_parts.append(str(thinking))
+                            if emit_reasoning:
+                                yield ModelEvent(
+                                    type="reasoning_delta", delta=str(thinking)
+                                )
+            else:
+                for text in getattr(stream, "text_stream", []):
+                    if text:
+                        content_parts.append(str(text))
+                        yield ModelEvent(type="delta", delta=str(text))
             get_final = getattr(stream, "get_final_message", None)
             if callable(get_final):
                 final_message = get_final()
-        usage = (
-            self._extract_usage(final_message) if final_message is not None else None
-        )
-        response = ModelResponse(
-            content=self._extract_text(final_message) or "".join(content_parts),
-            provider=self.provider_name,
-            model=call_params["model"],
-            raw=final_message,
-            usage=usage,
-        )
+        if final_message is not None:
+            response = self._messages_model_response(final_message, call_params)
+            if not response.content and content_parts:
+                response.content = "".join(content_parts)
+            if response.reasoning is None and reasoning_parts:
+                response.reasoning = "".join(reasoning_parts)
+            usage = response.usage
+        else:
+            usage = None
+            reasoning_text = "".join(reasoning_parts) or None
+            metadata: Dict[str, Any] = {}
+            if reasoning_text is not None:
+                metadata["reasoning_kind"] = "full"
+            response = ModelResponse(
+                content="".join(content_parts),
+                reasoning=reasoning_text,
+                provider=self.provider_name,
+                model=call_params["model"],
+                usage=usage,
+                metadata=metadata,
+            )
         if usage:
             yield ModelEvent(type="usage", usage=usage)
         yield ModelEvent(type="final", response=response, usage=usage)
@@ -549,30 +666,123 @@ class AnthropicProvider:
     def _stream_messages_create(
         self,
         call_params: Dict[str, Any],
+        *,
+        emit_reasoning: bool = True,
     ) -> Iterator[ModelEvent]:
         content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        tool_blocks: Dict[int, Dict[str, Any]] = {}
+        assistant_blocks: List[Dict[str, Any]] = []
         usage: Optional[Usage] = None
+        finish_reason: Optional[str] = None
         stream = self.client.messages.create(**call_params)
         for event in stream:
             event_type = str(self._event_value(event, "type", ""))
-            if event_type in {"content_block_delta", "text_delta"}:
+            if event_type == "content_block_start":
+                block = self._event_value(event, "content_block", None)
+                index = int(self._event_value(event, "index", len(tool_blocks)))
+                if self._event_value(block, "type", "") == "tool_use":
+                    tool_blocks[index] = {
+                        "id": str(self._event_value(block, "id", "") or ""),
+                        "name": str(self._event_value(block, "name", "") or ""),
+                        "input": self._event_value(block, "input", None),
+                        "json_parts": [],
+                    }
+            elif event_type in {"content_block_delta", "text_delta"}:
                 delta = self._event_value(event, "delta", event)
-                text = self._event_value(delta, "text", "")
-                if text:
-                    content_parts.append(str(text))
-                    yield ModelEvent(type="delta", delta=str(text))
+                delta_type = str(self._event_value(delta, "type", ""))
+                if delta_type == "thinking_delta":
+                    thinking = self._event_value(delta, "thinking", "")
+                    if thinking:
+                        reasoning_parts.append(str(thinking))
+                        if emit_reasoning:
+                            yield ModelEvent(
+                                type="reasoning_delta", delta=str(thinking)
+                            )
+                elif delta_type == "input_json_delta":
+                    partial = self._event_value(delta, "partial_json", "")
+                    index = int(self._event_value(event, "index", 0))
+                    if index in tool_blocks and partial:
+                        tool_blocks[index]["json_parts"].append(str(partial))
+                    if partial:
+                        yield ModelEvent(
+                            type="tool_call_delta",
+                            metadata={"delta": str(partial), "index": index},
+                        )
+                else:
+                    text = self._event_value(delta, "text", "")
+                    if text:
+                        content_parts.append(str(text))
+                        yield ModelEvent(type="delta", delta=str(text))
             elif event_type == "message_delta":
                 usage = self._extract_usage(event) or usage
+                delta = self._event_value(event, "delta", None)
+                stop = self._event_value(delta, "stop_reason", None)
+                if isinstance(stop, str):
+                    finish_reason = stop
+            elif event_type == "message_start":
+                msg = self._event_value(event, "message", None)
+                if msg is not None:
+                    usage = self._extract_usage(msg) or usage
             elif event_type == "error":
                 yield ModelEvent(
                     type="error",
                     metadata={"message": self._redact(str(event))},
                 )
+
+        content = "".join(content_parts)
+        reasoning_text = "".join(reasoning_parts) or None
+        if content:
+            assistant_blocks.append({"type": "text", "text": content})
+        tool_calls: List[ToolCall] = []
+        for index in sorted(tool_blocks):
+            entry = tool_blocks[index]
+            raw_json = "".join(entry["json_parts"])
+            if raw_json:
+                try:
+                    parsed_input = json.loads(raw_json)
+                except (TypeError, json.JSONDecodeError, RecursionError):
+                    parsed_input = {"raw": raw_json}
+            elif isinstance(entry["input"], dict):
+                parsed_input = entry["input"]
+            else:
+                parsed_input = {}
+            if not isinstance(parsed_input, dict):
+                parsed_input = {"raw": parsed_input}
+            block_dict = {
+                "type": "tool_use",
+                "id": entry["id"] or f"toolu_{index}",
+                "name": entry["name"],
+                "input": parsed_input,
+            }
+            assistant_blocks.append(block_dict)
+            tool_calls.append(
+                ToolCall(
+                    id=block_dict["id"],
+                    name=block_dict["name"],
+                    arguments=parsed_input,
+                    raw=block_dict,
+                )
+            )
+        metadata: Dict[str, Any] = {
+            "anthropic_assistant_content": assistant_blocks,
+        }
+        if reasoning_text is not None:
+            metadata["reasoning_kind"] = "full"
+        if tool_calls:
+            metadata["anthropic_messages"] = [
+                *call_params["messages"],
+                {"role": "assistant", "content": assistant_blocks},
+            ]
         response = ModelResponse(
-            content="".join(content_parts),
+            content=content,
+            reasoning=reasoning_text,
             provider=self.provider_name,
             model=call_params["model"],
+            tool_calls=tool_calls,
             usage=usage,
+            finish_reason=finish_reason,
+            metadata=metadata,
         )
         if usage:
             yield ModelEvent(type="usage", usage=usage)
@@ -1071,16 +1281,100 @@ class AnthropicProvider:
                 yield event
             return
         call_params = self._messages_params(request, tools=tools)
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
+        async for event in self._astream_messages(
+            call_params, emit_reasoning=emit_reasoning
+        ):
+            yield event
+
+    async def astream_continue_with_tool_results(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        results: List[ToolResult],
+    ) -> AsyncIterator[ModelEvent]:
+        """Asynchronously stream an Anthropic tool continuation round."""
+        if not self._use_native_async():
+            events = await asyncio.to_thread(
+                lambda: list(
+                    self.stream_continue_with_tool_results(request, response, results)
+                )
+            )
+            for event in events:
+                yield event
+            return
+        call_params, _ = self._build_continuation_messages(request, response, results)
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
+        async for event in self._astream_messages(
+            call_params, emit_reasoning=emit_reasoning
+        ):
+            yield event
+
+    async def _astream_messages(
+        self,
+        call_params: Dict[str, Any],
+        *,
+        emit_reasoning: bool = True,
+    ) -> AsyncIterator[ModelEvent]:
         stream_factory = getattr(self.async_client.messages, "stream", None)
         content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        tool_blocks: Dict[int, Dict[str, Any]] = {}
         final_message: Any = None
+        usage: Optional[Usage] = None
+        finish_reason: Optional[str] = None
         if callable(stream_factory):
             filtered = self._filter_sdk_params(stream_factory, call_params)
             async with stream_factory(**filtered) as stream:
-                async for text in stream.text_stream:
-                    if text:
-                        content_parts.append(str(text))
-                        yield ModelEvent(type="delta", delta=str(text))
+                if hasattr(stream, "__aiter__"):
+                    async for event in stream:
+                        event_type = str(self._event_value(event, "type", ""))
+                        if event_type == "content_block_delta":
+                            delta = self._event_value(event, "delta", event)
+                            delta_type = str(self._event_value(delta, "type", ""))
+                            if delta_type == "thinking_delta":
+                                thinking = self._event_value(delta, "thinking", "")
+                                if thinking:
+                                    reasoning_parts.append(str(thinking))
+                                    if emit_reasoning:
+                                        yield ModelEvent(
+                                            type="reasoning_delta", delta=str(thinking)
+                                        )
+                            elif delta_type == "input_json_delta":
+                                partial = self._event_value(delta, "partial_json", "")
+                                if partial:
+                                    yield ModelEvent(
+                                        type="tool_call_delta",
+                                        metadata={
+                                            "delta": str(partial),
+                                            "index": self._event_value(
+                                                event, "index", 0
+                                            ),
+                                        },
+                                    )
+                            else:
+                                text = self._event_value(delta, "text", "")
+                                if text:
+                                    content_parts.append(str(text))
+                                    yield ModelEvent(type="delta", delta=str(text))
+                        elif event_type == "text":
+                            text = self._event_value(event, "text", "")
+                            if text:
+                                content_parts.append(str(text))
+                                yield ModelEvent(type="delta", delta=str(text))
+                        elif event_type == "thinking":
+                            thinking = self._event_value(event, "thinking", "")
+                            if thinking:
+                                reasoning_parts.append(str(thinking))
+                                if emit_reasoning:
+                                    yield ModelEvent(
+                                        type="reasoning_delta", delta=str(thinking)
+                                    )
+                else:
+                    async for text in stream.text_stream:
+                        if text:
+                            content_parts.append(str(text))
+                            yield ModelEvent(type="delta", delta=str(text))
                 get_final = getattr(stream, "get_final_message", None)
                 if callable(get_final):
                     final_message = await get_final()
@@ -1091,26 +1385,119 @@ class AnthropicProvider:
             )
             stream = await self.async_client.messages.create(**filtered)
             async for event in stream:
-                delta = getattr(event, "delta", None)
-                text = getattr(delta, "text", None) if delta is not None else None
-                if text:
-                    content_parts.append(str(text))
-                    yield ModelEvent(type="delta", delta=str(text))
-        usage = (
-            self._extract_usage(final_message) if final_message is not None else None
-        )
-        final_response = ModelResponse(
-            content=(
-                self._extract_text(final_message)
-                if final_message is not None
-                else "".join(content_parts)
+                event_type = str(self._event_value(event, "type", ""))
+                if event_type == "content_block_start":
+                    block = self._event_value(event, "content_block", None)
+                    index = int(self._event_value(event, "index", len(tool_blocks)))
+                    if self._event_value(block, "type", "") == "tool_use":
+                        tool_blocks[index] = {
+                            "id": str(self._event_value(block, "id", "") or ""),
+                            "name": str(self._event_value(block, "name", "") or ""),
+                            "input": self._event_value(block, "input", None),
+                            "json_parts": [],
+                        }
+                elif event_type in {"content_block_delta", "text_delta"} or (
+                    not event_type and getattr(event, "delta", None) is not None
+                ):
+                    delta = self._event_value(event, "delta", event)
+                    delta_type = str(self._event_value(delta, "type", ""))
+                    if delta_type == "thinking_delta":
+                        thinking = self._event_value(delta, "thinking", "")
+                        if thinking:
+                            reasoning_parts.append(str(thinking))
+                            if emit_reasoning:
+                                yield ModelEvent(
+                                    type="reasoning_delta", delta=str(thinking)
+                                )
+                    elif delta_type == "input_json_delta":
+                        partial = self._event_value(delta, "partial_json", "")
+                        index = int(self._event_value(event, "index", 0))
+                        if index in tool_blocks and partial:
+                            tool_blocks[index]["json_parts"].append(str(partial))
+                        if partial:
+                            yield ModelEvent(
+                                type="tool_call_delta",
+                                metadata={"delta": str(partial), "index": index},
+                            )
+                    else:
+                        text = self._event_value(delta, "text", "")
+                        if text:
+                            content_parts.append(str(text))
+                            yield ModelEvent(type="delta", delta=str(text))
+                elif event_type == "message_delta":
+                    usage = self._extract_usage(event) or usage
+                    delta = self._event_value(event, "delta", None)
+                    stop = self._event_value(delta, "stop_reason", None)
+                    if isinstance(stop, str):
+                        finish_reason = stop
+                elif event_type == "message_start":
+                    msg = self._event_value(event, "message", None)
+                    if msg is not None:
+                        usage = self._extract_usage(msg) or usage
+
+        if final_message is not None:
+            final_response = self._messages_model_response(final_message, call_params)
+            if not final_response.content and content_parts:
+                final_response.content = "".join(content_parts)
+            if final_response.reasoning is None and reasoning_parts:
+                final_response.reasoning = "".join(reasoning_parts)
+            usage = final_response.usage
+        else:
+            content = "".join(content_parts)
+            reasoning_text = "".join(reasoning_parts) or None
+            assistant_blocks: List[Dict[str, Any]] = []
+            if content:
+                assistant_blocks.append({"type": "text", "text": content})
+            tool_calls: List[ToolCall] = []
+            for index in sorted(tool_blocks):
+                entry = tool_blocks[index]
+                raw_json = "".join(entry["json_parts"])
+                if raw_json:
+                    try:
+                        parsed_input = json.loads(raw_json)
+                    except (TypeError, json.JSONDecodeError, RecursionError):
+                        parsed_input = {"raw": raw_json}
+                elif isinstance(entry["input"], dict):
+                    parsed_input = entry["input"]
+                else:
+                    parsed_input = {}
+                if not isinstance(parsed_input, dict):
+                    parsed_input = {"raw": parsed_input}
+                block_dict = {
+                    "type": "tool_use",
+                    "id": entry["id"] or f"toolu_{index}",
+                    "name": entry["name"],
+                    "input": parsed_input,
+                }
+                assistant_blocks.append(block_dict)
+                tool_calls.append(
+                    ToolCall(
+                        id=block_dict["id"],
+                        name=block_dict["name"],
+                        arguments=parsed_input,
+                        raw=block_dict,
+                    )
+                )
+            metadata: Dict[str, Any] = {
+                "anthropic_assistant_content": assistant_blocks,
+            }
+            if reasoning_text is not None:
+                metadata["reasoning_kind"] = "full"
+            if tool_calls:
+                metadata["anthropic_messages"] = [
+                    *call_params["messages"],
+                    {"role": "assistant", "content": assistant_blocks},
+                ]
+            final_response = ModelResponse(
+                content=content,
+                reasoning=reasoning_text,
+                provider=self.provider_name,
+                model=call_params["model"],
+                tool_calls=tool_calls,
+                usage=usage,
+                finish_reason=finish_reason,
+                metadata=metadata,
             )
-            or "".join(content_parts),
-            provider=self.provider_name,
-            model=call_params["model"],
-            raw=final_message,
-            usage=usage,
-        )
         if usage is not None:
             yield ModelEvent(type="usage", usage=usage)
         yield ModelEvent(type="final", response=final_response, usage=usage)

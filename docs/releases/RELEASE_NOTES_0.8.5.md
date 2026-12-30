@@ -14,10 +14,14 @@ and `praval.pursue`) on top of the v0.8.4 model runtime.
   OpenAI-compatible, Anthropic, Gemini (`aiohttp`), Cohere, and Ollama native,
   with `ModelCall.status == "cancelled"` accounting and `Agent.aclose()`.
 - **Live streaming with tools & parallel tool calls (WP3):** `stream()` and
-  `astream()` emit `round_start`, per-round `delta`, `tool_call`,
-  `tool_result`, `usage`, `model_call`, and `final` events in real time. Tools
-  decorated with `parallel_safe=True` execute concurrently within a round while
-  preserving order and error isolation.
+  `astream()` stream each tool-loop round natively token by token with
+  `round_start`, per-round `reasoning_delta` (including `reasoning_content`,
+  `reasoning`, and inline `<think>...</think>` blocks), `delta`, `round_end`
+  (`has_tool_calls`), `tool_call`, enriched `tool_result` (`ok`, `duration_ms`,
+  `summary`), cumulative `usage`, per-round spans, `model_call`, and `final`
+  events, with before-first-delta round retries and HITL / `ToolRoundLimitError`
+  parity. Tools decorated with `parallel_safe=True` execute concurrently within
+  a round while preserving order and error isolation.
 - **Durable run checkpoints (WP4):** `RunCheckpoint`, `CheckpointHook`,
   `InMemoryCheckpointStore`, `SQLiteCheckpointStore`, and
   `Agent.resume_from_checkpoint()` / `aresume_from_checkpoint()` let

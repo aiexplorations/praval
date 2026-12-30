@@ -639,16 +639,20 @@ def test_runtime_tool_stream_emits_normalized_call_and_result_events():
     assert [event.type for event in events] == [
         "start",
         "round_start",
+        "round_end",
         "tool_call",
         "tool_result",
         "round_start",
         "delta",
+        "round_end",
         "model_call",
         "model_call",
         "final",
     ]
-    assert events[2].tool_call.name == "echo"
-    assert events[3].tool_result.content == "hi"
+    assert events[2].metadata["has_tool_calls"] is True
+    assert events[3].tool_call.name == "echo"
+    assert events[4].tool_result.content == "hi"
+    assert events[7].metadata["has_tool_calls"] is False
     assert events[-1].response.content == "hi"
 
 
@@ -684,10 +688,12 @@ async def test_runtime_async_tool_stream_emits_normalized_events():
     assert [event.type for event in events] == [
         "start",
         "round_start",
+        "round_end",
         "tool_call",
         "tool_result",
         "round_start",
         "delta",
+        "round_end",
         "model_call",
         "model_call",
         "final",

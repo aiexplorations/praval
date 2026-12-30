@@ -48,6 +48,7 @@ class GeminiProvider:
         tools=True,
         streaming=True,
         native_streaming=True,
+        tool_streaming=True,
         structured_outputs=True,
         json_schema_mode="json_schema",
         multimodal=True,
@@ -209,15 +210,95 @@ class GeminiProvider:
             metadata=metadata,
         )
 
-    def stream(self, request: ModelRequest) -> Iterator[ModelEvent]:
-        """Stream Gemini responses as provider-neutral events."""
-        payload = self._build_payload(
-            [message.model_dump(exclude_none=True) for message in request.messages],
-            None,
-            request=request,
+    def _build_continuation_payload(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        tool_results: List[ToolResult],
+    ) -> Dict[str, Any]:
+        template = response.metadata.get("gemini_payload")
+        contents = response.metadata.get("gemini_contents")
+        if not isinstance(template, dict) or not isinstance(contents, list):
+            raise ProviderError("Gemini tool continuation state is missing")
+        payload = dict(template)
+        payload["contents"] = copy.deepcopy(list(contents))
+        native_ids = self._native_function_call_ids(contents)
+        payload["contents"].append(
+            {
+                "role": "user",
+                "parts": [
+                    self._function_response_part(
+                        result,
+                        call_id=(
+                            result.tool_call_id
+                            if result.tool_call_id in native_ids
+                            else None
+                        ),
+                    )
+                    for result in tool_results
+                ],
+            }
         )
+        return payload
+
+    def _finalize_stream_response(
+        self,
+        payload: Dict[str, Any],
+        *,
+        content_parts: List[str],
+        reasoning_parts: List[str],
+        model_parts: List[Dict[str, Any]],
+        function_calls: List[Dict[str, Any]],
+        usage: Optional[Usage],
+        finish_reason: Optional[str],
+    ) -> ModelResponse:
+        content = "".join(content_parts)
+        reasoning_text = "".join(reasoning_parts) or None
+        metadata: Dict[str, Any] = {}
+        if reasoning_text is not None:
+            metadata["reasoning_kind"] = "summary"
+        tool_calls: List[ToolCall] = []
+        if function_calls:
+            tool_calls = [
+                ToolCall(
+                    id=str(call["id"]),
+                    name=str(call["name"]),
+                    arguments=(
+                        call.get("args") if isinstance(call.get("args"), dict) else {}
+                    ),
+                    raw=call.get("raw"),
+                )
+                for call in function_calls
+            ]
+            template = {k: v for k, v in payload.items() if k != "contents"}
+            contents = list(payload.get("contents") or [])
+            contents.append({"role": "model", "parts": copy.deepcopy(model_parts)})
+            metadata["gemini_payload"] = template
+            metadata["gemini_contents"] = contents
+        return ModelResponse(
+            content=content,
+            reasoning=reasoning_text,
+            provider=self.provider_name,
+            model=self._model_name(),
+            tool_calls=tool_calls,
+            usage=usage,
+            finish_reason=finish_reason,
+            metadata=metadata,
+        )
+
+    def _stream_payload(
+        self,
+        request: ModelRequest,
+        payload: Dict[str, Any],
+    ) -> Iterator[ModelEvent]:
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
         content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        model_parts: List[Dict[str, Any]] = []
+        function_calls: List[Dict[str, Any]] = []
+        id_offset = self._content_function_call_count(payload.get("contents") or [])
         usage: Optional[Usage] = None
+        finish_reason: Optional[str] = None
         try:
             for data in self._post_stream(
                 "streamGenerateContent",
@@ -225,23 +306,66 @@ class GeminiProvider:
                 timeout=request.timeout,
             ):
                 usage = gemini_usage(data) or usage
+                fr = self._extract_finish_reason(data)
+                if fr is not None:
+                    finish_reason = fr
+                candidate_parts = self._candidate_content(data).get("parts") or []
+                for part in candidate_parts:
+                    if isinstance(part, dict):
+                        model_parts.append(copy.deepcopy(part))
+                r_text = self._extract_reasoning(data)
+                if r_text:
+                    reasoning_parts.append(r_text)
+                    if emit_reasoning:
+                        yield ModelEvent(type="reasoning_delta", delta=r_text)
                 text = self._extract_text(data)
                 if text:
                     content_parts.append(text)
                     yield ModelEvent(type="delta", delta=text)
+                chunk_calls = self._extract_function_calls(
+                    data, id_offset=id_offset + len(function_calls)
+                )
+                if chunk_calls:
+                    function_calls.extend(chunk_calls)
         except Exception as e:
             error = self._provider_error(e, "Gemini streaming error")
             yield ModelEvent(type="error", metadata={"message": error.message})
             raise error from e
-        response = ModelResponse(
-            content="".join(content_parts),
-            provider=self.provider_name,
-            model=self._model_name(),
+        response = self._finalize_stream_response(
+            payload,
+            content_parts=content_parts,
+            reasoning_parts=reasoning_parts,
+            model_parts=model_parts,
+            function_calls=function_calls,
             usage=usage,
+            finish_reason=finish_reason,
         )
         if usage is not None:
             yield ModelEvent(type="usage", usage=usage)
         yield ModelEvent(type="final", response=response, usage=usage)
+
+    def stream(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Iterator[ModelEvent]:
+        """Stream Gemini responses as provider-neutral events."""
+        payload = self._build_payload(
+            [message.model_dump(exclude_none=True) for message in request.messages],
+            tools,
+            request=request,
+        )
+        yield from self._stream_payload(request, payload)
+
+    def stream_continue_with_tool_results(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        tool_results: List[ToolResult],
+    ) -> Iterator[ModelEvent]:
+        """Stream a Gemini continuation round after executing tools."""
+        payload = self._build_continuation_payload(request, response, tool_results)
+        yield from self._stream_payload(request, payload)
 
     def close(self) -> None:
         """Gemini REST provider does not hold persistent resources."""
@@ -954,20 +1078,19 @@ class GeminiProvider:
             return self._runtime_tool_call_response(data, payload, function_calls)
         return self._model_response_from_gemini(data, self._model_name())
 
-    async def astream(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
-        """Stream Gemini responses natively via aiohttp."""
-        if not self._use_native_async():
-            events = await asyncio.to_thread(lambda: list(self.stream(request)))
-            for event in events:
-                yield event
-            return
-        payload = self._build_payload(
-            [message.model_dump(exclude_none=True) for message in request.messages],
-            None,
-            request=request,
-        )
+    async def _astream_payload(
+        self,
+        request: ModelRequest,
+        payload: Dict[str, Any],
+    ) -> AsyncIterator[ModelEvent]:
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
         content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        model_parts: List[Dict[str, Any]] = []
+        function_calls: List[Dict[str, Any]] = []
+        id_offset = self._content_function_call_count(payload.get("contents") or [])
         usage: Optional[Usage] = None
+        finish_reason: Optional[str] = None
         try:
             async for data in self._apost_stream(
                 "streamGenerateContent",
@@ -975,23 +1098,86 @@ class GeminiProvider:
                 timeout=request.timeout,
             ):
                 usage = gemini_usage(data) or usage
+                fr = self._extract_finish_reason(data)
+                if fr is not None:
+                    finish_reason = fr
+                candidate_parts = self._candidate_content(data).get("parts") or []
+                for part in candidate_parts:
+                    if isinstance(part, dict):
+                        model_parts.append(copy.deepcopy(part))
+                r_text = self._extract_reasoning(data)
+                if r_text:
+                    reasoning_parts.append(r_text)
+                    if emit_reasoning:
+                        yield ModelEvent(type="reasoning_delta", delta=r_text)
                 text = self._extract_text(data)
                 if text:
                     content_parts.append(text)
                     yield ModelEvent(type="delta", delta=text)
+                chunk_calls = self._extract_function_calls(
+                    data, id_offset=id_offset + len(function_calls)
+                )
+                if chunk_calls:
+                    function_calls.extend(chunk_calls)
         except Exception as e:
             error = self._provider_error(e, "Gemini streaming error")
             yield ModelEvent(type="error", metadata={"message": error.message})
             raise error from e
-        response = ModelResponse(
-            content="".join(content_parts),
-            provider=self.provider_name,
-            model=self._model_name(),
+        response = self._finalize_stream_response(
+            payload,
+            content_parts=content_parts,
+            reasoning_parts=reasoning_parts,
+            model_parts=model_parts,
+            function_calls=function_calls,
             usage=usage,
+            finish_reason=finish_reason,
         )
         if usage is not None:
             yield ModelEvent(type="usage", usage=usage)
         yield ModelEvent(type="final", response=response, usage=usage)
+
+    async def astream(
+        self,
+        request: ModelRequest,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        """Stream Gemini responses natively via aiohttp."""
+        if not self._use_native_async():
+            events = await asyncio.to_thread(
+                lambda: list(self.stream(request, tools=tools))
+            )
+            for event in events:
+                yield event
+            return
+        payload = self._build_payload(
+            [message.model_dump(exclude_none=True) for message in request.messages],
+            tools,
+            request=request,
+        )
+        async for event in self._astream_payload(request, payload):
+            yield event
+
+    async def astream_continue_with_tool_results(
+        self,
+        request: ModelRequest,
+        response: ModelResponse,
+        tool_results: List[ToolResult],
+    ) -> AsyncIterator[ModelEvent]:
+        """Asynchronously stream a Gemini tool continuation round."""
+        if not self._use_native_async():
+            events = await asyncio.to_thread(
+                lambda: list(
+                    self.stream_continue_with_tool_results(
+                        request, response, tool_results
+                    )
+                )
+            )
+            for event in events:
+                yield event
+            return
+        payload = self._build_continuation_payload(request, response, tool_results)
+        async for event in self._astream_payload(request, payload):
+            yield event
 
     async def aclose(self) -> None:
         """Close the cached ``aiohttp.ClientSession`` if open."""

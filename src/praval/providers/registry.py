@@ -284,6 +284,7 @@ def register_default_providers(registry: ProviderRegistry) -> None:
         tools=True,
         streaming=True,
         native_streaming=True,
+        tool_streaming=True,
         structured_outputs=True,
         json_schema_mode="json_schema",
         multimodal=True,
@@ -300,6 +301,7 @@ def register_default_providers(registry: ProviderRegistry) -> None:
         tools=True,
         streaming=True,
         native_streaming=True,
+        tool_streaming=True,
         local=True,
     )
     registry.register_provider(

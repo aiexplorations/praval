@@ -29,6 +29,7 @@ from typing import (
     Tuple,
     TypeVar,
     Union,
+    cast,
 )
 
 from opentelemetry import trace
@@ -40,6 +41,12 @@ from ._metering_runtime import (
     complete_metered_response,
     get_active_run_capture,
     metered_run,
+)
+from ._stream_helpers import (
+    ThinkTagSplitter,
+    ToolCallDeltaAssembler,
+    sum_usage,
+    summarize_tool_result,
 )
 from .core.exceptions import (
     BudgetExceededError,
@@ -66,6 +73,7 @@ from .models import (
     ToolCall,
     ToolResult,
     ToolSpec,
+    Usage,
 )
 from .models.observation import RetryObservation
 from .providers.errors import fill_provider_error_fields, map_provider_exception
@@ -915,25 +923,38 @@ class ModelRuntime:
         self.validate_request(request)
         record_model_facts(provider=self.provider_name, model=request.model)
         started = time.perf_counter()
+        provider_stream = self._get_concrete_provider_method("stream")
+        uses_native = bool(
+            self._supports_native_tool_streaming(request)
+            and provider_stream is not None
+        )
         yield ModelEvent(
             type="start",
             metadata={
                 "provider": self.provider_name,
                 "model": request.model,
-                "native_streaming": self.resolve_capabilities(request).native_streaming,
+                "native_streaming": (
+                    uses_native
+                    if tools
+                    else self.resolve_capabilities(request).native_streaming
+                ),
             },
         )
         if tools:
             with self._span(request) as span:
                 stream_state = self._new_stream_state()
-                for event in self._stream_with_tools(request, tools=tools):
+                for event in self._stream_with_tools(
+                    request,
+                    tools=tools,
+                    checkpoint_hook=checkpoint_hook,
+                    run_id=run_id,
+                ):
                     if event.type == "final" and event.response is not None:
                         self._validate_final_response(request, event.response)
                     self._record_stream_event(event, span, started, stream_state)
                     yield event
                 self._finish_stream_facts(stream_state)
             return
-        provider_stream = self._get_concrete_provider_method("stream")
         if provider_stream is not None:
             with self._span(request) as span:
                 stream_state = self._new_stream_state()
@@ -992,25 +1013,34 @@ class ModelRuntime:
         self.validate_request(request)
         record_model_facts(provider=self.provider_name, model=request.model)
         started = time.perf_counter()
+        concrete_astream = self._get_concrete_provider_method("astream")
         if tools:
+            uses_native = bool(
+                self._supports_native_tool_streaming(request)
+                and concrete_astream is not None
+            )
             yield ModelEvent(
                 type="start",
                 metadata={
                     "provider": self.provider_name,
                     "model": request.model,
-                    "native_streaming": False,
+                    "native_streaming": uses_native,
                 },
             )
             with self._span(request) as span:
                 stream_state = self._new_stream_state()
-                async for event in self._astream_with_tools(request, tools=tools):
+                async for event in self._astream_with_tools(
+                    request,
+                    tools=tools,
+                    checkpoint_hook=checkpoint_hook,
+                    run_id=run_id,
+                ):
                     if event.type == "final" and event.response is not None:
                         self._validate_final_response(request, event.response)
                     self._record_stream_event(event, span, started, stream_state)
                     yield event
                 self._finish_stream_facts(stream_state)
             return
-        concrete_astream = self._get_concrete_provider_method("astream")
         if concrete_astream is not None:
             yield ModelEvent(
                 type="start",
@@ -1672,7 +1702,10 @@ class ModelRuntime:
             call_scope = ProviderCallScope(
                 self, operation, request, attempt_number, _round_index
             )
-            with call_scope.activate(), self._provider_span(request, operation):
+            with (
+                call_scope.activate(),
+                self._provider_span(request, operation, round_index=_round_index),
+            ):
                 try:
                     result = fn(*args, **kwargs)
                     call_scope.finish(result)
@@ -1719,7 +1752,10 @@ class ModelRuntime:
             call_scope = ProviderCallScope(
                 self, operation, request, attempt_number, _round_index
             )
-            with call_scope.activate(), self._provider_span(request, operation):
+            with (
+                call_scope.activate(),
+                self._provider_span(request, operation, round_index=_round_index),
+            ):
                 try:
                     result = await fn(*args, **kwargs)
                     call_scope.finish(result)
@@ -1762,10 +1798,15 @@ class ModelRuntime:
         stream is retried and yielded before the exception otherwise.
         """
         retries = self._max_provider_retries()
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
         attempt = 1
         while True:
             emitted = False
             held_error: Optional[ModelEvent] = None
+            saw_native_reasoning = False
+            think_splitter = ThinkTagSplitter()
+            content_parts: List[str] = []
+            reasoning_parts: List[str] = []
             call_scope = ProviderCallScope(self, "stream", request, attempt)
             try:
                 with self._provider_span(request, "stream"):
@@ -1777,17 +1818,95 @@ class ModelRuntime:
                         if not emitted and held_error is None and event.type == "error":
                             held_error = event
                             continue
+                        if event.usage is not None:
+                            call_scope.usage = event.usage
+                        if event.type == "reasoning_delta":
+                            saw_native_reasoning = True
+                            if event.delta:
+                                reasoning_parts.append(event.delta)
+                            if not emit_reasoning:
+                                continue
+                            if held_error is not None:
+                                yield held_error
+                                held_error = None
+                            emitted = True
+                            yield event
+                            continue
+                        if (
+                            event.type == "delta"
+                            and event.delta
+                            and not saw_native_reasoning
+                        ):
+                            for kind, frag in think_splitter.feed(event.delta):
+                                if kind == "reasoning":
+                                    reasoning_parts.append(frag)
+                                    if emit_reasoning:
+                                        if held_error is not None:
+                                            yield held_error
+                                            held_error = None
+                                        emitted = True
+                                        yield ModelEvent(
+                                            type="reasoning_delta",
+                                            delta=frag,
+                                            metadata=dict(event.metadata),
+                                        )
+                                else:
+                                    content_parts.append(frag)
+                                    if held_error is not None:
+                                        yield held_error
+                                        held_error = None
+                                    emitted = True
+                                    yield ModelEvent(
+                                        type="delta",
+                                        delta=frag,
+                                        metadata=dict(event.metadata),
+                                    )
+                            continue
+                        if event.type == "final":
+                            for kind, frag in think_splitter.flush():
+                                if kind == "reasoning":
+                                    reasoning_parts.append(frag)
+                                    if emit_reasoning:
+                                        if held_error is not None:
+                                            yield held_error
+                                            held_error = None
+                                        emitted = True
+                                        yield ModelEvent(
+                                            type="reasoning_delta", delta=frag
+                                        )
+                                else:
+                                    content_parts.append(frag)
+                                    if held_error is not None:
+                                        yield held_error
+                                        held_error = None
+                                    emitted = True
+                                    yield ModelEvent(type="delta", delta=frag)
+                            if event.response is not None:
+                                if think_splitter.saw_think:
+                                    event.response = event.response.model_copy(
+                                        update={
+                                            "content": "".join(content_parts),
+                                            "reasoning": event.response.reasoning
+                                            or "".join(reasoning_parts)
+                                            or None,
+                                        }
+                                    )
+                                if event.response.usage is None:
+                                    event.response.usage = call_scope.usage
+                                call_scope.finish(event.response)
                         if held_error is not None:
                             yield held_error
                             held_error = None
                         emitted = True
-                        if event.usage is not None:
-                            call_scope.usage = event.usage
-                        if event.type == "final" and event.response is not None:
-                            if event.response.usage is None:
-                                event.response.usage = call_scope.usage
-                            call_scope.finish(event.response)
                         yield event
+                    for kind, frag in think_splitter.flush():
+                        if kind == "reasoning":
+                            if emit_reasoning:
+                                emitted = True
+                                yield ModelEvent(type="reasoning_delta", delta=frag)
+                        else:
+                            emitted = True
+                            yield ModelEvent(type="delta", delta=frag)
                 if held_error is not None:
                     yield held_error
                 call_scope.finish()
@@ -1824,10 +1943,15 @@ class ModelRuntime:
     ) -> AsyncIterator[ModelEvent]:
         """Async ``_stream_provider_events``."""
         retries = self._max_provider_retries()
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
         attempt = 1
         while True:
             emitted = False
             held_error: Optional[ModelEvent] = None
+            saw_native_reasoning = False
+            think_splitter = ThinkTagSplitter()
+            content_parts: List[str] = []
+            reasoning_parts: List[str] = []
             call_scope = ProviderCallScope(self, "stream", request, attempt)
             try:
                 with self._provider_span(request, "stream"):
@@ -1839,17 +1963,95 @@ class ModelRuntime:
                         if not emitted and held_error is None and event.type == "error":
                             held_error = event
                             continue
+                        if event.usage is not None:
+                            call_scope.usage = event.usage
+                        if event.type == "reasoning_delta":
+                            saw_native_reasoning = True
+                            if event.delta:
+                                reasoning_parts.append(event.delta)
+                            if not emit_reasoning:
+                                continue
+                            if held_error is not None:
+                                yield held_error
+                                held_error = None
+                            emitted = True
+                            yield event
+                            continue
+                        if (
+                            event.type == "delta"
+                            and event.delta
+                            and not saw_native_reasoning
+                        ):
+                            for kind, frag in think_splitter.feed(event.delta):
+                                if kind == "reasoning":
+                                    reasoning_parts.append(frag)
+                                    if emit_reasoning:
+                                        if held_error is not None:
+                                            yield held_error
+                                            held_error = None
+                                        emitted = True
+                                        yield ModelEvent(
+                                            type="reasoning_delta",
+                                            delta=frag,
+                                            metadata=dict(event.metadata),
+                                        )
+                                else:
+                                    content_parts.append(frag)
+                                    if held_error is not None:
+                                        yield held_error
+                                        held_error = None
+                                    emitted = True
+                                    yield ModelEvent(
+                                        type="delta",
+                                        delta=frag,
+                                        metadata=dict(event.metadata),
+                                    )
+                            continue
+                        if event.type == "final":
+                            for kind, frag in think_splitter.flush():
+                                if kind == "reasoning":
+                                    reasoning_parts.append(frag)
+                                    if emit_reasoning:
+                                        if held_error is not None:
+                                            yield held_error
+                                            held_error = None
+                                        emitted = True
+                                        yield ModelEvent(
+                                            type="reasoning_delta", delta=frag
+                                        )
+                                else:
+                                    content_parts.append(frag)
+                                    if held_error is not None:
+                                        yield held_error
+                                        held_error = None
+                                    emitted = True
+                                    yield ModelEvent(type="delta", delta=frag)
+                            if event.response is not None:
+                                if think_splitter.saw_think:
+                                    event.response = event.response.model_copy(
+                                        update={
+                                            "content": "".join(content_parts),
+                                            "reasoning": event.response.reasoning
+                                            or "".join(reasoning_parts)
+                                            or None,
+                                        }
+                                    )
+                                if event.response.usage is None:
+                                    event.response.usage = call_scope.usage
+                                call_scope.finish(event.response)
                         if held_error is not None:
                             yield held_error
                             held_error = None
                         emitted = True
-                        if event.usage is not None:
-                            call_scope.usage = event.usage
-                        if event.type == "final" and event.response is not None:
-                            if event.response.usage is None:
-                                event.response.usage = call_scope.usage
-                            call_scope.finish(event.response)
                         yield event
+                    for kind, frag in think_splitter.flush():
+                        if kind == "reasoning":
+                            if emit_reasoning:
+                                emitted = True
+                                yield ModelEvent(type="reasoning_delta", delta=frag)
+                        else:
+                            emitted = True
+                            yield ModelEvent(type="delta", delta=frag)
                 if held_error is not None:
                     yield held_error
                 call_scope.finish()
@@ -2120,16 +2322,820 @@ class ModelRuntime:
             )
         return round_results
 
+    def _supports_native_tool_streaming(self, request: ModelRequest) -> bool:
+        """Return True when this provider supports native per-round streaming."""
+        if (
+            self._provider_declares_capabilities()
+            and not self.capabilities.native_streaming
+        ):
+            return False
+        return bool(self.resolve_capabilities(request).native_streaming)
+
+    @staticmethod
+    def _round_end_event(
+        round_index: int,
+        round_calls: List[ToolCall],
+        finish_reason: Optional[str],
+    ) -> ModelEvent:
+        metadata: Dict[str, Any] = {
+            "round_index": round_index,
+            "has_tool_calls": bool(round_calls),
+            "tool_call_count": len(round_calls),
+        }
+        if finish_reason is not None:
+            metadata["finish_reason"] = finish_reason
+        return ModelEvent(type="round_end", metadata=metadata)
+
+    @staticmethod
+    def _tool_result_event(
+        result: ToolResult,
+        *,
+        round_index: int,
+        duration_ms: float,
+    ) -> ModelEvent:
+        return ModelEvent(
+            type="tool_result",
+            tool_result=result,
+            metadata={
+                "round_index": round_index,
+                "tool_call_id": result.tool_call_id,
+                "name": result.name,
+                "ok": not result.is_error,
+                "is_error": result.is_error,
+                "duration_ms": round(max(0.0, duration_ms), 3),
+                "summary": summarize_tool_result(result.content),
+            },
+        )
+
+    @staticmethod
+    def _append_tool_round_messages(
+        round_request: ModelRequest,
+        current: ModelResponse,
+        round_calls: List[ToolCall],
+        round_results: List[ToolResult],
+    ) -> ModelRequest:
+        """Append assistant tool_calls and tool result messages for next round."""
+        assistant_tool_calls = [
+            {
+                "id": tc.id,
+                "type": "function",
+                "function": {
+                    "name": tc.name,
+                    "arguments": json.dumps(tc.arguments),
+                },
+            }
+            for tc in round_calls
+        ]
+        next_messages = list(round_request.messages)
+        next_messages.append(
+            ModelMessage.model_validate(
+                {
+                    "role": "assistant",
+                    "content": current.content or None,
+                    "tool_calls": assistant_tool_calls,
+                }
+            )
+        )
+        for tr in round_results:
+            next_messages.append(
+                ModelMessage(
+                    role="tool",
+                    tool_call_id=tr.tool_call_id,
+                    name=tr.name,
+                    content=tr.content,
+                )
+            )
+        return round_request.model_copy(update={"messages": next_messages})
+
+    def _execute_round_tools_sync_timed(
+        self,
+        request: ModelRequest,
+        current: ModelResponse,
+        round_calls: List[ToolCall],
+        *,
+        tools: List[Dict[str, Any]],
+        round_index: int,
+        all_calls: List[ToolCall],
+        all_results: List[ToolResult],
+    ) -> List[Tuple[ToolResult, float]]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _run_one(index: int, call: ToolCall) -> Tuple[ToolResult, float]:
+            t0 = time.perf_counter()
+            res = self._execute_runtime_tool_call(
+                request,
+                call,
+                tools=tools,
+                round_index=round_index,
+                previous_results=all_results,
+                continuation_state=self._runtime_continuation_state(
+                    request,
+                    current,
+                    round_index=round_index,
+                    round_calls=round_calls,
+                    current_index=index,
+                    round_results=[],
+                    all_calls=all_calls,
+                    all_results=all_results,
+                ),
+            )
+            return res, (time.perf_counter() - t0) * 1000.0
+
+        with ThreadPoolExecutor(max_workers=min(len(round_calls), 8)) as pool:
+            futures = [
+                pool.submit(copy_context().run, _run_one, idx, tc)
+                for idx, tc in enumerate(round_calls)
+            ]
+            return [fut.result() for fut in futures]
+
+    async def _execute_round_tools_async_timed(
+        self,
+        request: ModelRequest,
+        current: ModelResponse,
+        round_calls: List[ToolCall],
+        *,
+        tools: List[Dict[str, Any]],
+        round_index: int,
+        all_calls: List[ToolCall],
+        all_results: List[ToolResult],
+    ) -> List[Tuple[ToolResult, float]]:
+        async def _run_one(index: int, call: ToolCall) -> Tuple[ToolResult, float]:
+            t0 = time.perf_counter()
+            res = await self._execute_runtime_tool_call_async(
+                request,
+                call,
+                tools=tools,
+                round_index=round_index,
+                previous_results=all_results,
+                continuation_state=self._runtime_continuation_state(
+                    request,
+                    current,
+                    round_index=round_index,
+                    round_calls=round_calls,
+                    current_index=index,
+                    round_results=[],
+                    all_calls=all_calls,
+                    all_results=all_results,
+                ),
+            )
+            return res, (time.perf_counter() - t0) * 1000.0
+
+        return list(
+            await asyncio.gather(
+                *(_run_one(idx, tc) for idx, tc in enumerate(round_calls))
+            )
+        )
+
+    def _stream_tool_round(
+        self,
+        round_request: ModelRequest,
+        *,
+        operation: str,
+        round_index: int,
+        open_stream: Callable[[], Iterator[ModelEvent]],
+        outcome: Dict[str, Any],
+    ) -> Iterator[ModelEvent]:
+        """Stream one tool-loop round, retrying only before any delta is yielded."""
+        self._enforce_budgets(round_request)
+        retries = self._max_provider_retries()
+        emit_reasoning = bool(round_request.stream_options.get("reasoning", True))
+        attempt = 1
+        while True:
+            emitted_delta = False
+            held_error: Optional[ModelEvent] = None
+            content_parts: List[str] = []
+            reasoning_parts: List[str] = []
+            saw_native_reasoning = False
+            think_splitter = ThinkTagSplitter()
+            assembler = ToolCallDeltaAssembler()
+            emitted_tool_calls: List[ToolCall] = []
+            round_usage: Optional[Usage] = None
+            round_response: Optional[ModelResponse] = None
+            scope_round_index = None if round_index == 0 else round_index - 1
+            call_scope = ProviderCallScope(
+                self, operation, round_request, attempt, scope_round_index
+            )
+            try:
+                with self._provider_span(
+                    round_request, operation, round_index=round_index
+                ):
+                    events = open_stream()
+                    for event in self._scoped_stream_events(events, call_scope):
+                        if (
+                            not emitted_delta
+                            and held_error is None
+                            and event.type == "error"
+                        ):
+                            held_error = event
+                            continue
+                        if event.usage is not None:
+                            round_usage = event.usage
+                            call_scope.usage = event.usage
+                        if event.type == "reasoning_delta":
+                            if event.delta:
+                                saw_native_reasoning = True
+                                reasoning_parts.append(event.delta)
+                                if emit_reasoning:
+                                    if held_error is not None:
+                                        yield held_error
+                                        held_error = None
+                                    emitted_delta = True
+                                    yield ModelEvent(
+                                        type="reasoning_delta",
+                                        delta=event.delta,
+                                        metadata={
+                                            **event.metadata,
+                                            "round_index": round_index,
+                                        },
+                                    )
+                        elif event.type == "delta":
+                            if event.delta:
+                                if not saw_native_reasoning:
+                                    for kind, frag in think_splitter.feed(event.delta):
+                                        if kind == "reasoning":
+                                            reasoning_parts.append(frag)
+                                            if emit_reasoning:
+                                                if held_error is not None:
+                                                    yield held_error
+                                                    held_error = None
+                                                emitted_delta = True
+                                                yield ModelEvent(
+                                                    type="reasoning_delta",
+                                                    delta=frag,
+                                                    metadata={
+                                                        **event.metadata,
+                                                        "round_index": round_index,
+                                                    },
+                                                )
+                                        else:
+                                            content_parts.append(frag)
+                                            if held_error is not None:
+                                                yield held_error
+                                                held_error = None
+                                            emitted_delta = True
+                                            yield ModelEvent(
+                                                type="delta",
+                                                delta=frag,
+                                                metadata={
+                                                    **event.metadata,
+                                                    "round_index": round_index,
+                                                },
+                                            )
+                                else:
+                                    content_parts.append(event.delta)
+                                    if held_error is not None:
+                                        yield held_error
+                                        held_error = None
+                                    emitted_delta = True
+                                    yield ModelEvent(
+                                        type="delta",
+                                        delta=event.delta,
+                                        metadata={
+                                            **event.metadata,
+                                            "round_index": round_index,
+                                        },
+                                    )
+                        elif event.type == "tool_call_delta":
+                            assembler.feed(event.metadata.get("delta"))
+                        elif event.type == "tool_call" and event.tool_call is not None:
+                            emitted_tool_calls.append(event.tool_call)
+                        elif event.type == "usage":
+                            continue
+                        elif event.type == "final":
+                            round_response = event.response
+                        elif event.type == "error":
+                            yield event
+
+                    for kind, frag in think_splitter.flush():
+                        if kind == "reasoning":
+                            reasoning_parts.append(frag)
+                            if emit_reasoning:
+                                if held_error is not None:
+                                    yield held_error
+                                    held_error = None
+                                emitted_delta = True
+                                yield ModelEvent(
+                                    type="reasoning_delta",
+                                    delta=frag,
+                                    metadata={"round_index": round_index},
+                                )
+                        else:
+                            content_parts.append(frag)
+                            if held_error is not None:
+                                yield held_error
+                                held_error = None
+                            emitted_delta = True
+                            yield ModelEvent(
+                                type="delta",
+                                delta=frag,
+                                metadata={"round_index": round_index},
+                            )
+
+                    if held_error is not None:
+                        yield held_error
+                        held_error = None
+
+                    content_text = "".join(content_parts)
+                    reasoning_text = "".join(reasoning_parts) or None
+                    if round_response is None:
+                        round_response = ModelResponse(
+                            content=content_text,
+                            reasoning=reasoning_text,
+                            provider=self.provider_name,
+                            model=round_request.model,
+                            usage=round_usage,
+                        )
+                    else:
+                        round_response = round_response.model_copy()
+                        if think_splitter.saw_think:
+                            round_response.content = content_text
+                        elif not round_response.content and content_text:
+                            round_response.content = content_text
+                        if reasoning_text is not None and not round_response.reasoning:
+                            round_response.reasoning = reasoning_text
+                        if round_response.usage is None and round_usage is not None:
+                            round_response.usage = round_usage
+                    if not round_response.tool_calls:
+                        if assembler.has_calls():
+                            round_response.tool_calls = assembler.to_tool_calls()
+                        elif emitted_tool_calls:
+                            round_response.tool_calls = list(emitted_tool_calls)
+                    if not round_response.provider:
+                        round_response.provider = self.provider_name
+                    if not round_response.model:
+                        round_response.model = round_request.model
+                    call_scope.finish(round_response)
+                outcome["response"] = round_response
+                outcome["usage"] = round_response.usage or round_usage
+                return
+            except (GeneratorExit, asyncio.CancelledError):
+                call_scope.finish(status="cancelled")
+                raise
+            except (InterventionRequired, HITLConfigurationError, BudgetExceededError):
+                raise
+            except Exception as exc:
+                call_scope.finish(status="error")
+                error = self._provider_error(exc, operation, round_request)
+                if emitted_delta or not error.retryable or attempt > retries:
+                    if held_error is not None:
+                        yield held_error
+                    if error is exc:
+                        raise
+                    raise error from exc
+                delay = _retry_backoff_seconds(attempt, error)
+                self._record_retry(
+                    attempt, error, operation=operation, backoff_seconds=delay
+                )
+                _sleep(delay)
+            finally:
+                if not call_scope.finished:
+                    call_scope.finish(status="error")
+            attempt += 1
+
+    async def _astream_tool_round(
+        self,
+        round_request: ModelRequest,
+        *,
+        operation: str,
+        round_index: int,
+        open_stream: Callable[[], AsyncIterator[ModelEvent]],
+        outcome: Dict[str, Any],
+    ) -> AsyncIterator[ModelEvent]:
+        """Async ``_stream_tool_round``."""
+        self._enforce_budgets(round_request)
+        retries = self._max_provider_retries()
+        emit_reasoning = bool(round_request.stream_options.get("reasoning", True))
+        attempt = 1
+        while True:
+            emitted_delta = False
+            held_error: Optional[ModelEvent] = None
+            content_parts: List[str] = []
+            reasoning_parts: List[str] = []
+            saw_native_reasoning = False
+            think_splitter = ThinkTagSplitter()
+            assembler = ToolCallDeltaAssembler()
+            emitted_tool_calls: List[ToolCall] = []
+            round_usage: Optional[Usage] = None
+            round_response: Optional[ModelResponse] = None
+            scope_round_index = None if round_index == 0 else round_index - 1
+            call_scope = ProviderCallScope(
+                self, operation, round_request, attempt, scope_round_index
+            )
+            try:
+                with self._provider_span(
+                    round_request, operation, round_index=round_index
+                ):
+                    events = open_stream()
+                    async for event in self._scoped_astream_events(events, call_scope):
+                        if (
+                            not emitted_delta
+                            and held_error is None
+                            and event.type == "error"
+                        ):
+                            held_error = event
+                            continue
+                        if event.usage is not None:
+                            round_usage = event.usage
+                            call_scope.usage = event.usage
+                        if event.type == "reasoning_delta":
+                            if event.delta:
+                                saw_native_reasoning = True
+                                reasoning_parts.append(event.delta)
+                                if emit_reasoning:
+                                    if held_error is not None:
+                                        yield held_error
+                                        held_error = None
+                                    emitted_delta = True
+                                    yield ModelEvent(
+                                        type="reasoning_delta",
+                                        delta=event.delta,
+                                        metadata={
+                                            **event.metadata,
+                                            "round_index": round_index,
+                                        },
+                                    )
+                        elif event.type == "delta":
+                            if event.delta:
+                                if not saw_native_reasoning:
+                                    for kind, frag in think_splitter.feed(event.delta):
+                                        if kind == "reasoning":
+                                            reasoning_parts.append(frag)
+                                            if emit_reasoning:
+                                                if held_error is not None:
+                                                    yield held_error
+                                                    held_error = None
+                                                emitted_delta = True
+                                                yield ModelEvent(
+                                                    type="reasoning_delta",
+                                                    delta=frag,
+                                                    metadata={
+                                                        **event.metadata,
+                                                        "round_index": round_index,
+                                                    },
+                                                )
+                                        else:
+                                            content_parts.append(frag)
+                                            if held_error is not None:
+                                                yield held_error
+                                                held_error = None
+                                            emitted_delta = True
+                                            yield ModelEvent(
+                                                type="delta",
+                                                delta=frag,
+                                                metadata={
+                                                    **event.metadata,
+                                                    "round_index": round_index,
+                                                },
+                                            )
+                                else:
+                                    content_parts.append(event.delta)
+                                    if held_error is not None:
+                                        yield held_error
+                                        held_error = None
+                                    emitted_delta = True
+                                    yield ModelEvent(
+                                        type="delta",
+                                        delta=event.delta,
+                                        metadata={
+                                            **event.metadata,
+                                            "round_index": round_index,
+                                        },
+                                    )
+                        elif event.type == "tool_call_delta":
+                            assembler.feed(event.metadata.get("delta"))
+                        elif event.type == "tool_call" and event.tool_call is not None:
+                            emitted_tool_calls.append(event.tool_call)
+                        elif event.type == "usage":
+                            continue
+                        elif event.type == "final":
+                            round_response = event.response
+                        elif event.type == "error":
+                            yield event
+
+                    for kind, frag in think_splitter.flush():
+                        if kind == "reasoning":
+                            reasoning_parts.append(frag)
+                            if emit_reasoning:
+                                if held_error is not None:
+                                    yield held_error
+                                    held_error = None
+                                emitted_delta = True
+                                yield ModelEvent(
+                                    type="reasoning_delta",
+                                    delta=frag,
+                                    metadata={"round_index": round_index},
+                                )
+                        else:
+                            content_parts.append(frag)
+                            if held_error is not None:
+                                yield held_error
+                                held_error = None
+                            emitted_delta = True
+                            yield ModelEvent(
+                                type="delta",
+                                delta=frag,
+                                metadata={"round_index": round_index},
+                            )
+
+                    if held_error is not None:
+                        yield held_error
+                        held_error = None
+
+                    content_text = "".join(content_parts)
+                    reasoning_text = "".join(reasoning_parts) or None
+                    if round_response is None:
+                        round_response = ModelResponse(
+                            content=content_text,
+                            reasoning=reasoning_text,
+                            provider=self.provider_name,
+                            model=round_request.model,
+                            usage=round_usage,
+                        )
+                    else:
+                        round_response = round_response.model_copy()
+                        if think_splitter.saw_think:
+                            round_response.content = content_text
+                        elif not round_response.content and content_text:
+                            round_response.content = content_text
+                        if reasoning_text is not None and not round_response.reasoning:
+                            round_response.reasoning = reasoning_text
+                        if round_response.usage is None and round_usage is not None:
+                            round_response.usage = round_usage
+                    if not round_response.tool_calls:
+                        if assembler.has_calls():
+                            round_response.tool_calls = assembler.to_tool_calls()
+                        elif emitted_tool_calls:
+                            round_response.tool_calls = list(emitted_tool_calls)
+                    if not round_response.provider:
+                        round_response.provider = self.provider_name
+                    if not round_response.model:
+                        round_response.model = round_request.model
+                    call_scope.finish(round_response)
+                outcome["response"] = round_response
+                outcome["usage"] = round_response.usage or round_usage
+                return
+            except (GeneratorExit, asyncio.CancelledError):
+                call_scope.finish(status="cancelled")
+                raise
+            except (InterventionRequired, HITLConfigurationError, BudgetExceededError):
+                raise
+            except Exception as exc:
+                call_scope.finish(status="error")
+                error = self._provider_error(exc, operation, round_request)
+                if emitted_delta or not error.retryable or attempt > retries:
+                    if held_error is not None:
+                        yield held_error
+                    if error is exc:
+                        raise
+                    raise error from exc
+                delay = _retry_backoff_seconds(attempt, error)
+                self._record_retry(
+                    attempt, error, operation=operation, backoff_seconds=delay
+                )
+                await _async_sleep(delay)
+            finally:
+                if not call_scope.finished:
+                    call_scope.finish(status="error")
+            attempt += 1
+
     def _stream_with_tools(
         self,
         request: ModelRequest,
         *,
         tools: List[Dict[str, Any]],
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
     ) -> Iterator[ModelEvent]:
         """Run a sync tool loop emitting live events as each round and tool runs."""
+        provider_stream = self._get_concrete_provider_method("stream")
+        if (
+            self._supports_native_tool_streaming(request)
+            and provider_stream is not None
+        ):
+            yield from self._stream_with_tools_native(
+                request,
+                provider_stream=provider_stream,
+                tools=tools,
+                checkpoint_hook=checkpoint_hook,
+                run_id=run_id,
+            )
+            return
+        yield from self._stream_with_tools_fallback(
+            request,
+            tools=tools,
+            checkpoint_hook=checkpoint_hook,
+            run_id=run_id,
+        )
+
+    def _stream_with_tools_native(
+        self,
+        request: ModelRequest,
+        *,
+        provider_stream: Callable[..., Iterator[ModelEvent]],
+        tools: List[Dict[str, Any]],
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
+    ) -> Iterator[ModelEvent]:
+        """Stream each tool-loop round natively from the provider."""
+        stream_cont = self._get_concrete_provider_method(
+            "stream_continue_with_tool_results"
+        )
+        effective_run_id = (
+            run_id
+            or str((request.hitl_context or {}).get("run_id") or "")
+            or str(uuid.uuid4())
+        )
+        round_limit = self._tool_round_limit(request)
+        all_calls: List[ToolCall] = []
+        all_results: List[ToolResult] = []
+        round_usages: List[Optional[Usage]] = []
+        round_request = request
+
+        def _open_initial() -> Iterator[ModelEvent]:
+            try:
+                return provider_stream(round_request, tools=tools)
+            except TypeError:
+                return provider_stream(round_request)
+
+        open_stream: Callable[[], Iterator[ModelEvent]] = _open_initial
+
+        for round_index in range(0, round_limit + 1):
+            yield ModelEvent(type="round_start", metadata={"round_index": round_index})
+            operation = "stream" if round_index == 0 else "continue"
+            outcome: Dict[str, Any] = {}
+            yield from self._stream_tool_round(
+                round_request,
+                operation=operation,
+                round_index=round_index,
+                open_stream=open_stream,
+                outcome=outcome,
+            )
+            current: ModelResponse = outcome["response"]
+            round_usage: Optional[Usage] = outcome.get("usage")
+            if round_usage is not None:
+                round_usages.append(round_usage)
+                yield ModelEvent(
+                    type="usage",
+                    usage=round_usage,
+                    metadata={"round_index": round_index},
+                )
+            round_calls = list(current.tool_calls)
+            yield self._round_end_event(round_index, round_calls, current.finish_reason)
+
+            if not round_calls:
+                if all_calls:
+                    current.tool_calls = all_calls
+                    current.metadata = dict(current.metadata)
+                    current.metadata["tool_results"] = [
+                        result.model_dump(exclude_none=True) for result in all_results
+                    ]
+                total_usage = sum_usage(round_usages)
+                if total_usage is not None:
+                    current.usage = total_usage
+                current = self._complete_response(current, request)
+                self._emit_run_checkpoint(
+                    checkpoint_hook,
+                    run_id=effective_run_id,
+                    stage="completed",
+                    request=request,
+                    current=current,
+                    round_index=round_index,
+                    round_calls=[],
+                    round_results=[],
+                    all_calls=all_calls,
+                    all_results=all_results,
+                )
+                yield ModelEvent(type="final", response=current, usage=current.usage)
+                return
+
+            if round_index >= round_limit:
+                self._record_limit_reached("tool_rounds", round_limit)
+                raise ToolRoundLimitError(
+                    f"Provider exceeded maximum tool rounds ({round_limit})",
+                    limit=round_limit,
+                    provider=self.provider_name,
+                    model=request.model,
+                )
+
+            all_calls.extend(round_calls)
+            if self._can_run_tools_in_parallel(round_calls, tools):
+                for tc in round_calls:
+                    yield ModelEvent(
+                        type="tool_call",
+                        tool_call=tc,
+                        metadata={"round_index": round_index},
+                    )
+                timed_results = self._execute_round_tools_sync_timed(
+                    request,
+                    current,
+                    round_calls,
+                    tools=tools,
+                    round_index=round_index,
+                    all_calls=all_calls,
+                    all_results=all_results,
+                )
+                round_results = [tr for tr, _ in timed_results]
+                for tr, duration_ms in timed_results:
+                    yield self._tool_result_event(
+                        tr, round_index=round_index, duration_ms=duration_ms
+                    )
+            else:
+                round_results = []
+                for current_index, tool_call in enumerate(round_calls):
+                    yield ModelEvent(
+                        type="tool_call",
+                        tool_call=tool_call,
+                        metadata={"round_index": round_index},
+                    )
+                    continuation_state = self._runtime_continuation_state(
+                        request,
+                        current,
+                        round_index=round_index,
+                        round_calls=round_calls,
+                        current_index=current_index,
+                        round_results=round_results,
+                        all_calls=all_calls,
+                        all_results=all_results,
+                    )
+                    t0 = time.perf_counter()
+                    tr = self._execute_runtime_tool_call(
+                        request,
+                        tool_call,
+                        tools=tools,
+                        round_index=round_index,
+                        previous_results=all_results + round_results,
+                        continuation_state=continuation_state,
+                    )
+                    duration_ms = (time.perf_counter() - t0) * 1000.0
+                    round_results.append(tr)
+                    yield self._tool_result_event(
+                        tr, round_index=round_index, duration_ms=duration_ms
+                    )
+            all_results.extend(round_results)
+            self._emit_run_checkpoint(
+                checkpoint_hook,
+                run_id=effective_run_id,
+                stage="after_tools",
+                request=request,
+                current=current,
+                round_index=round_index,
+                round_calls=round_calls,
+                round_results=round_results,
+                all_calls=all_calls,
+                all_results=all_results,
+            )
+
+            if stream_cont is not None:
+                prev_response = current
+                prev_results = list(round_results)
+
+                def _open_continued(
+                    _cont: Any = stream_cont,
+                    _resp: ModelResponse = prev_response,
+                    _res: List[ToolResult] = prev_results,
+                ) -> Iterator[ModelEvent]:
+                    return cast(Iterator[ModelEvent], _cont(request, _resp, _res))
+
+                open_stream = _open_continued
+            else:
+                round_request = self._append_tool_round_messages(
+                    round_request, current, round_calls, round_results
+                )
+                next_req = round_request
+
+                def _open_next_request(
+                    _req: ModelRequest = next_req,
+                ) -> Iterator[ModelEvent]:
+                    try:
+                        return provider_stream(_req, tools=tools)
+                    except TypeError:
+                        return provider_stream(_req)
+
+                open_stream = _open_next_request
+
+    def _stream_with_tools_fallback(
+        self,
+        request: ModelRequest,
+        *,
+        tools: List[Dict[str, Any]],
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
+    ) -> Iterator[ModelEvent]:
+        """Fallback per-round sync tool loop for non-native streaming providers."""
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
+        effective_run_id = (
+            run_id
+            or str((request.hitl_context or {}).get("run_id") or "")
+            or str(uuid.uuid4())
+        )
+        round_usages: List[Optional[Usage]] = []
         yield ModelEvent(type="round_start", metadata={"round_index": 0})
         raw_response = self._call_provider(
-            "invoke", request, self._invoke_provider, request, tools=tools
+            "invoke",
+            request,
+            self._invoke_provider,
+            request,
+            tools=tools,
         )
         current = (
             self._complete_response(raw_response, request)
@@ -2139,16 +3145,27 @@ class ModelRuntime:
                 request,
             )
         )
+        if current.reasoning and emit_reasoning:
+            yield ModelEvent(
+                type="reasoning_delta",
+                delta=current.reasoning,
+                metadata={"round_index": 0},
+            )
         if current.content:
             yield ModelEvent(
                 type="delta", delta=current.content, metadata={"round_index": 0}
             )
         if current.usage is not None:
-            yield ModelEvent(type="usage", usage=current.usage)
+            round_usages.append(current.usage)
+            yield ModelEvent(
+                type="usage", usage=current.usage, metadata={"round_index": 0}
+            )
+        yield self._round_end_event(0, list(current.tool_calls), current.finish_reason)
 
         continuation = self._get_concrete_provider_method("continue_with_tool_results")
         all_calls: List[ToolCall] = []
         all_results: List[ToolResult] = []
+        last_round = 0
         if continuation is not None and current.tool_calls:
             round_limit = self._tool_round_limit(request)
             for round_index in range(0, round_limit):
@@ -2163,7 +3180,7 @@ class ModelRuntime:
                             tool_call=tc,
                             metadata={"round_index": round_index},
                         )
-                    round_results = self._execute_round_tools_sync(
+                    timed_results = self._execute_round_tools_sync_timed(
                         request,
                         current,
                         round_calls,
@@ -2172,11 +3189,10 @@ class ModelRuntime:
                         all_calls=all_calls,
                         all_results=all_results,
                     )
-                    for tr in round_results:
-                        yield ModelEvent(
-                            type="tool_result",
-                            tool_result=tr,
-                            metadata={"round_index": round_index},
+                    round_results = [tr for tr, _ in timed_results]
+                    for tr, duration_ms in timed_results:
+                        yield self._tool_result_event(
+                            tr, round_index=round_index, duration_ms=duration_ms
                         )
                 else:
                     round_results = []
@@ -2196,6 +3212,7 @@ class ModelRuntime:
                             all_calls=all_calls,
                             all_results=all_results,
                         )
+                        t0 = time.perf_counter()
                         tr = self._execute_runtime_tool_call(
                             request,
                             tool_call,
@@ -2204,15 +3221,27 @@ class ModelRuntime:
                             previous_results=all_results + round_results,
                             continuation_state=continuation_state,
                         )
+                        duration_ms = (time.perf_counter() - t0) * 1000.0
                         round_results.append(tr)
-                        yield ModelEvent(
-                            type="tool_result",
-                            tool_result=tr,
-                            metadata={"round_index": round_index},
+                        yield self._tool_result_event(
+                            tr, round_index=round_index, duration_ms=duration_ms
                         )
                 all_results.extend(round_results)
+                self._emit_run_checkpoint(
+                    checkpoint_hook,
+                    run_id=effective_run_id,
+                    stage="after_tools",
+                    request=request,
+                    current=current,
+                    round_index=round_index,
+                    round_calls=round_calls,
+                    round_results=round_results,
+                    all_calls=all_calls,
+                    all_results=all_results,
+                )
+                last_round = round_index + 1
                 yield ModelEvent(
-                    type="round_start", metadata={"round_index": round_index + 1}
+                    type="round_start", metadata={"round_index": last_round}
                 )
                 continued = self._call_provider(
                     "continue",
@@ -2231,14 +3260,28 @@ class ModelRuntime:
                         request,
                     )
                 )
+                if current.reasoning and emit_reasoning:
+                    yield ModelEvent(
+                        type="reasoning_delta",
+                        delta=current.reasoning,
+                        metadata={"round_index": last_round},
+                    )
                 if current.content:
                     yield ModelEvent(
                         type="delta",
                         delta=current.content,
-                        metadata={"round_index": round_index + 1},
+                        metadata={"round_index": last_round},
                     )
                 if current.usage is not None:
-                    yield ModelEvent(type="usage", usage=current.usage)
+                    round_usages.append(current.usage)
+                    yield ModelEvent(
+                        type="usage",
+                        usage=current.usage,
+                        metadata={"round_index": last_round},
+                    )
+                yield self._round_end_event(
+                    last_round, list(current.tool_calls), current.finish_reason
+                )
             else:
                 if current.tool_calls:
                     self._record_limit_reached("tool_rounds", round_limit)
@@ -2255,6 +3298,21 @@ class ModelRuntime:
             current.metadata["tool_results"] = [
                 result.model_dump(exclude_none=True) for result in all_results
             ]
+        total_usage = sum_usage(round_usages)
+        if total_usage is not None:
+            current.usage = total_usage
+        self._emit_run_checkpoint(
+            checkpoint_hook,
+            run_id=effective_run_id,
+            stage="completed",
+            request=request,
+            current=current,
+            round_index=last_round,
+            round_calls=[],
+            round_results=[],
+            all_calls=all_calls,
+            all_results=all_results,
+        )
         yield ModelEvent(type="final", response=current, usage=current.usage)
 
     async def _astream_with_tools(
@@ -2262,11 +3320,242 @@ class ModelRuntime:
         request: ModelRequest,
         *,
         tools: List[Dict[str, Any]],
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
     ) -> AsyncIterator[ModelEvent]:
         """Run an async tool loop emitting live events as each round and tool runs."""
+        provider_astream = self._get_concrete_provider_method("astream")
+        if (
+            self._supports_native_tool_streaming(request)
+            and provider_astream is not None
+        ):
+            async for event in self._astream_with_tools_native(
+                request,
+                provider_astream=provider_astream,
+                tools=tools,
+                checkpoint_hook=checkpoint_hook,
+                run_id=run_id,
+            ):
+                yield event
+            return
+        async for event in self._astream_with_tools_fallback(
+            request,
+            tools=tools,
+            checkpoint_hook=checkpoint_hook,
+            run_id=run_id,
+        ):
+            yield event
+
+    async def _astream_with_tools_native(
+        self,
+        request: ModelRequest,
+        *,
+        provider_astream: Callable[..., AsyncIterator[ModelEvent]],
+        tools: List[Dict[str, Any]],
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        """Stream each async tool-loop round natively from the provider."""
+        astream_cont = self._get_concrete_provider_method(
+            "astream_continue_with_tool_results"
+        )
+        effective_run_id = (
+            run_id
+            or str((request.hitl_context or {}).get("run_id") or "")
+            or str(uuid.uuid4())
+        )
+        round_limit = self._tool_round_limit(request)
+        all_calls: List[ToolCall] = []
+        all_results: List[ToolResult] = []
+        round_usages: List[Optional[Usage]] = []
+        round_request = request
+
+        def _open_initial() -> AsyncIterator[ModelEvent]:
+            try:
+                return provider_astream(round_request, tools=tools)
+            except TypeError:
+                return provider_astream(round_request)
+
+        open_stream: Callable[[], AsyncIterator[ModelEvent]] = _open_initial
+
+        for round_index in range(0, round_limit + 1):
+            yield ModelEvent(type="round_start", metadata={"round_index": round_index})
+            operation = "stream" if round_index == 0 else "continue"
+            outcome: Dict[str, Any] = {}
+            async for event in self._astream_tool_round(
+                round_request,
+                operation=operation,
+                round_index=round_index,
+                open_stream=open_stream,
+                outcome=outcome,
+            ):
+                yield event
+            current: ModelResponse = outcome["response"]
+            round_usage: Optional[Usage] = outcome.get("usage")
+            if round_usage is not None:
+                round_usages.append(round_usage)
+                yield ModelEvent(
+                    type="usage",
+                    usage=round_usage,
+                    metadata={"round_index": round_index},
+                )
+            round_calls = list(current.tool_calls)
+            yield self._round_end_event(round_index, round_calls, current.finish_reason)
+
+            if not round_calls:
+                if all_calls:
+                    current.tool_calls = all_calls
+                    current.metadata = dict(current.metadata)
+                    current.metadata["tool_results"] = [
+                        result.model_dump(exclude_none=True) for result in all_results
+                    ]
+                total_usage = sum_usage(round_usages)
+                if total_usage is not None:
+                    current.usage = total_usage
+                current = self._complete_response(current, request)
+                self._emit_run_checkpoint(
+                    checkpoint_hook,
+                    run_id=effective_run_id,
+                    stage="completed",
+                    request=request,
+                    current=current,
+                    round_index=round_index,
+                    round_calls=[],
+                    round_results=[],
+                    all_calls=all_calls,
+                    all_results=all_results,
+                )
+                yield ModelEvent(type="final", response=current, usage=current.usage)
+                return
+
+            if round_index >= round_limit:
+                self._record_limit_reached("tool_rounds", round_limit)
+                raise ToolRoundLimitError(
+                    f"Provider exceeded maximum tool rounds ({round_limit})",
+                    limit=round_limit,
+                    provider=self.provider_name,
+                    model=request.model,
+                )
+
+            all_calls.extend(round_calls)
+            if self._can_run_tools_in_parallel(round_calls, tools):
+                for tc in round_calls:
+                    yield ModelEvent(
+                        type="tool_call",
+                        tool_call=tc,
+                        metadata={"round_index": round_index},
+                    )
+                timed_results = await self._execute_round_tools_async_timed(
+                    request,
+                    current,
+                    round_calls,
+                    tools=tools,
+                    round_index=round_index,
+                    all_calls=all_calls,
+                    all_results=all_results,
+                )
+                round_results = [tr for tr, _ in timed_results]
+                for tr, duration_ms in timed_results:
+                    yield self._tool_result_event(
+                        tr, round_index=round_index, duration_ms=duration_ms
+                    )
+            else:
+                round_results = []
+                for current_index, tool_call in enumerate(round_calls):
+                    yield ModelEvent(
+                        type="tool_call",
+                        tool_call=tool_call,
+                        metadata={"round_index": round_index},
+                    )
+                    continuation_state = self._runtime_continuation_state(
+                        request,
+                        current,
+                        round_index=round_index,
+                        round_calls=round_calls,
+                        current_index=current_index,
+                        round_results=round_results,
+                        all_calls=all_calls,
+                        all_results=all_results,
+                    )
+                    t0 = time.perf_counter()
+                    tr = await self._execute_runtime_tool_call_async(
+                        request,
+                        tool_call,
+                        tools=tools,
+                        round_index=round_index,
+                        previous_results=all_results + round_results,
+                        continuation_state=continuation_state,
+                    )
+                    duration_ms = (time.perf_counter() - t0) * 1000.0
+                    round_results.append(tr)
+                    yield self._tool_result_event(
+                        tr, round_index=round_index, duration_ms=duration_ms
+                    )
+            all_results.extend(round_results)
+            self._emit_run_checkpoint(
+                checkpoint_hook,
+                run_id=effective_run_id,
+                stage="after_tools",
+                request=request,
+                current=current,
+                round_index=round_index,
+                round_calls=round_calls,
+                round_results=round_results,
+                all_calls=all_calls,
+                all_results=all_results,
+            )
+
+            if astream_cont is not None:
+                prev_response = current
+                prev_results = list(round_results)
+
+                def _open_continued(
+                    _cont: Any = astream_cont,
+                    _resp: ModelResponse = prev_response,
+                    _res: List[ToolResult] = prev_results,
+                ) -> AsyncIterator[ModelEvent]:
+                    return cast(AsyncIterator[ModelEvent], _cont(request, _resp, _res))
+
+                open_stream = _open_continued
+            else:
+                round_request = self._append_tool_round_messages(
+                    round_request, current, round_calls, round_results
+                )
+                next_req = round_request
+
+                def _open_next_request(
+                    _req: ModelRequest = next_req,
+                ) -> AsyncIterator[ModelEvent]:
+                    try:
+                        return provider_astream(_req, tools=tools)
+                    except TypeError:
+                        return provider_astream(_req)
+
+                open_stream = _open_next_request
+
+    async def _astream_with_tools_fallback(
+        self,
+        request: ModelRequest,
+        *,
+        tools: List[Dict[str, Any]],
+        checkpoint_hook: Optional[Any] = None,
+        run_id: Optional[str] = None,
+    ) -> AsyncIterator[ModelEvent]:
+        """Fallback per-round async tool loop for non-native streaming providers."""
+        emit_reasoning = bool(request.stream_options.get("reasoning", True))
+        effective_run_id = (
+            run_id
+            or str((request.hitl_context or {}).get("run_id") or "")
+            or str(uuid.uuid4())
+        )
+        round_usages: List[Optional[Usage]] = []
         yield ModelEvent(type="round_start", metadata={"round_index": 0})
         raw_response = await self._acall_provider(
-            "invoke", request, self._invoke_provider_async, request, tools=tools
+            "invoke",
+            request,
+            self._invoke_provider_async,
+            request,
+            tools=tools,
         )
         current = (
             self._complete_response(raw_response, request)
@@ -2276,18 +3565,29 @@ class ModelRuntime:
                 request,
             )
         )
+        if current.reasoning and emit_reasoning:
+            yield ModelEvent(
+                type="reasoning_delta",
+                delta=current.reasoning,
+                metadata={"round_index": 0},
+            )
         if current.content:
             yield ModelEvent(
                 type="delta", delta=current.content, metadata={"round_index": 0}
             )
         if current.usage is not None:
-            yield ModelEvent(type="usage", usage=current.usage)
+            round_usages.append(current.usage)
+            yield ModelEvent(
+                type="usage", usage=current.usage, metadata={"round_index": 0}
+            )
+        yield self._round_end_event(0, list(current.tool_calls), current.finish_reason)
 
         continuation = self._get_concrete_provider_method(
             "acontinue_with_tool_results"
         ) or self._get_concrete_provider_method("continue_with_tool_results")
         all_calls: List[ToolCall] = []
         all_results: List[ToolResult] = []
+        last_round = 0
         if continuation is not None and current.tool_calls:
             round_limit = self._tool_round_limit(request)
             for round_index in range(0, round_limit):
@@ -2302,7 +3602,7 @@ class ModelRuntime:
                             tool_call=tc,
                             metadata={"round_index": round_index},
                         )
-                    round_results = await self._execute_round_tools_async(
+                    timed_results = await self._execute_round_tools_async_timed(
                         request,
                         current,
                         round_calls,
@@ -2311,11 +3611,10 @@ class ModelRuntime:
                         all_calls=all_calls,
                         all_results=all_results,
                     )
-                    for tr in round_results:
-                        yield ModelEvent(
-                            type="tool_result",
-                            tool_result=tr,
-                            metadata={"round_index": round_index},
+                    round_results = [tr for tr, _ in timed_results]
+                    for tr, duration_ms in timed_results:
+                        yield self._tool_result_event(
+                            tr, round_index=round_index, duration_ms=duration_ms
                         )
                 else:
                     round_results = []
@@ -2335,6 +3634,7 @@ class ModelRuntime:
                             all_calls=all_calls,
                             all_results=all_results,
                         )
+                        t0 = time.perf_counter()
                         tr = await self._execute_runtime_tool_call_async(
                             request,
                             tool_call,
@@ -2343,15 +3643,27 @@ class ModelRuntime:
                             previous_results=all_results + round_results,
                             continuation_state=continuation_state,
                         )
+                        duration_ms = (time.perf_counter() - t0) * 1000.0
                         round_results.append(tr)
-                        yield ModelEvent(
-                            type="tool_result",
-                            tool_result=tr,
-                            metadata={"round_index": round_index},
+                        yield self._tool_result_event(
+                            tr, round_index=round_index, duration_ms=duration_ms
                         )
                 all_results.extend(round_results)
+                self._emit_run_checkpoint(
+                    checkpoint_hook,
+                    run_id=effective_run_id,
+                    stage="after_tools",
+                    request=request,
+                    current=current,
+                    round_index=round_index,
+                    round_calls=round_calls,
+                    round_results=round_results,
+                    all_calls=all_calls,
+                    all_results=all_results,
+                )
+                last_round = round_index + 1
                 yield ModelEvent(
-                    type="round_start", metadata={"round_index": round_index + 1}
+                    type="round_start", metadata={"round_index": last_round}
                 )
                 continued = await self._acall_provider(
                     "continue",
@@ -2371,14 +3683,28 @@ class ModelRuntime:
                         request,
                     )
                 )
+                if current.reasoning and emit_reasoning:
+                    yield ModelEvent(
+                        type="reasoning_delta",
+                        delta=current.reasoning,
+                        metadata={"round_index": last_round},
+                    )
                 if current.content:
                     yield ModelEvent(
                         type="delta",
                         delta=current.content,
-                        metadata={"round_index": round_index + 1},
+                        metadata={"round_index": last_round},
                     )
                 if current.usage is not None:
-                    yield ModelEvent(type="usage", usage=current.usage)
+                    round_usages.append(current.usage)
+                    yield ModelEvent(
+                        type="usage",
+                        usage=current.usage,
+                        metadata={"round_index": last_round},
+                    )
+                yield self._round_end_event(
+                    last_round, list(current.tool_calls), current.finish_reason
+                )
             else:
                 if current.tool_calls:
                     self._record_limit_reached("tool_rounds", round_limit)
@@ -2395,6 +3721,21 @@ class ModelRuntime:
             current.metadata["tool_results"] = [
                 result.model_dump(exclude_none=True) for result in all_results
             ]
+        total_usage = sum_usage(round_usages)
+        if total_usage is not None:
+            current.usage = total_usage
+        self._emit_run_checkpoint(
+            checkpoint_hook,
+            run_id=effective_run_id,
+            stage="completed",
+            request=request,
+            current=current,
+            round_index=last_round,
+            round_calls=[],
+            round_results=[],
+            all_calls=all_calls,
+            all_results=all_results,
+        )
         yield ModelEvent(type="final", response=current, usage=current.usage)
 
     def _emit_run_checkpoint(
@@ -3474,13 +4815,22 @@ class ModelRuntime:
             },
         )
 
-    def _provider_span(self, request: ModelRequest, operation: str) -> Any:
+    def _provider_span(
+        self,
+        request: ModelRequest,
+        operation: str,
+        *,
+        round_index: Optional[int] = None,
+    ) -> Any:
+        attributes: Dict[str, Any] = {
+            "gen_ai.provider.name": self.provider_name,
+            "gen_ai.request.model": request.model or "",
+            "gen_ai.operation.name": operation,
+        }
+        if round_index is not None:
+            attributes["praval.round_index"] = round_index
         return operation_span(
             f"provider.{operation}",
             kind=trace.SpanKind.CLIENT,
-            attributes={
-                "gen_ai.provider.name": self.provider_name,
-                "gen_ai.request.model": request.model or "",
-                "gen_ai.operation.name": operation,
-            },
+            attributes=attributes,
         )

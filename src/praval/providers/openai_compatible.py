@@ -34,6 +34,7 @@ class OpenAICompatibleProvider(OpenAIProvider):
         tools=True,
         streaming=True,
         native_streaming=True,
+        tool_streaming=True,
         local=True,
     )
 
@@ -148,6 +149,15 @@ class OpenAICompatibleProvider(OpenAIProvider):
             extra_body["chat_template_kwargs"] = ctk
             retry_params["extra_body"] = extra_body
         return retry_params
+
+    def _enrich_stream_assistant_message(
+        self,
+        assistant_message: Dict[str, Any],
+        reasoning_field: Optional[str],
+        reasoning_text: Optional[str],
+    ) -> None:
+        if reasoning_field and reasoning_text:
+            assistant_message[reasoning_field] = reasoning_text
 
     def _chat_model_response(
         self, response: Any, call_params: Dict[str, Any]

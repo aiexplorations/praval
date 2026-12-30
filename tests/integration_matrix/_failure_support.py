@@ -72,6 +72,12 @@ class ScriptedProvider:
         return ModelResponse(content="done", finish_reason="stop")
 
     def stream(self, request: Any, tools: Any = None) -> Any:
+        if request.tools:
+            response = self.invoke(request, tools=tools)
+            if response.content:
+                yield ModelEvent(type="delta", delta=response.content)
+            yield ModelEvent(type="final", response=response)
+            return
         self.streams.append(request.model_dump())
         if self.phase == "before":
             self._fail("before")
@@ -79,8 +85,22 @@ class ScriptedProvider:
         self._fail("midstream")
         yield ModelEvent(type="final", response=ModelResponse(content="done"))
 
+    def stream_continue_with_tool_results(
+        self, request: Any, response: ModelResponse, results: Any
+    ) -> Any:
+        continued = self.continue_with_tool_results(request, response, results)
+        if continued.content:
+            yield ModelEvent(type="delta", delta=continued.content)
+        yield ModelEvent(type="final", response=continued)
+
     async def astream(self, request: Any, tools: Any = None) -> Any:
         for event in self.stream(request, tools):
+            yield event
+
+    async def astream_continue_with_tool_results(
+        self, request: Any, response: ModelResponse, results: Any
+    ) -> Any:
+        for event in self.stream_continue_with_tool_results(request, response, results):
             yield event
 
 

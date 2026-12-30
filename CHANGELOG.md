@@ -17,10 +17,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Agent.aclose()` and explicit cancellation accounting (`ModelCall.status ==
   "cancelled"`, `UsageTotals.cancelled_calls`).
 - **Live streaming with tools & parallel tool calls:** `stream()` / `astream()`
-  now emit per-round `round_start`, `delta`, `tool_call`, `tool_result`,
-  `usage`, `model_call`, and `final` events live instead of replaying after the
-  loop. Tools marked `parallel_safe=True` execute concurrently within a round
-  while preserving call order and error isolation.
+  now stream each tool-loop round natively token by token (assembling
+  `tool_call_delta` chunks via `ChatCompletionStreamState` / index merging),
+  emitting `round_start`, per-round `reasoning_delta` (including
+  `reasoning_content`, `reasoning`, and inline `<think>...</think>` blocks),
+  `delta`, `round_end` (with `has_tool_calls`), `tool_call`, enriched
+  `tool_result` (`name`, `tool_call_id`, `ok`, `is_error`, `duration_ms`,
+  `summary`), cumulative `usage`, per-round spans (`praval.round_index`),
+  `model_call`, and `final` events, with before-first-delta retry semantics and
+  full HITL / `ToolRoundLimitError` parity. Tools marked `parallel_safe=True`
+  execute concurrently within a round while preserving call order and error
+  isolation.
 - **Durable run checkpoints:** Added `RunCheckpoint`, `CheckpointHook`,
   `InMemoryCheckpointStore`, `SQLiteCheckpointStore`, and
   `Agent.resume_from_checkpoint()` / `aresume_from_checkpoint()` to recover

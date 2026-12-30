@@ -82,11 +82,51 @@ class OpenAIHarness(Harness):
     def build(self, monkeypatch: pytest.MonkeyPatch) -> Any:
         monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
         client = Mock()
-        client.chat.completions.create.side_effect = self.respond
+        client.chat.completions.create.side_effect = self._chat_respond
         with patch("praval.providers.openai.openai.OpenAI", return_value=client):
             return OpenAIProvider(
                 AgentConfig(provider="openai", model=self.model, max_tokens=100)
             )
+
+    def _chat_respond(self, **params: Any) -> Any:
+        response = self.respond(**params)
+        if not params.get("stream"):
+            return response
+        msg = response.choices[0].message
+        delta: Dict[str, Any] = {}
+        if getattr(msg, "content", None):
+            delta["content"] = msg.content
+        raw_tool_calls = getattr(msg, "tool_calls", None) or []
+        if raw_tool_calls:
+            delta["tool_calls"] = [
+                {
+                    "index": idx,
+                    "id": tc["id"] if isinstance(tc, dict) else tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": (
+                            tc["function"]["name"]
+                            if isinstance(tc, dict)
+                            else tc.function.name
+                        ),
+                        "arguments": (
+                            tc["function"]["arguments"]
+                            if isinstance(tc, dict)
+                            else tc.function.arguments
+                        ),
+                    },
+                }
+                for idx, tc in enumerate(raw_tool_calls)
+            ]
+        finish_reason = "tool_calls" if raw_tool_calls else "stop"
+        return iter(
+            [
+                SimpleNamespace(
+                    choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)],
+                    usage=getattr(response, "usage", None),
+                )
+            ]
+        )
 
     def tool_turn(self, calls: List[Tuple[str, Dict[str, Any]]]) -> Any:
         tool_calls = [
@@ -143,7 +183,7 @@ class OpenAICompatibleHarness(OpenAIHarness):
 
     def build(self, monkeypatch: pytest.MonkeyPatch) -> Any:
         client = Mock()
-        client.chat.completions.create.side_effect = self.respond
+        client.chat.completions.create.side_effect = self._chat_respond
         with patch(
             "praval.providers.openai_compatible.openai.OpenAI", return_value=client
         ):
@@ -160,13 +200,56 @@ class AnthropicHarness(Harness):
     def build(self, monkeypatch: pytest.MonkeyPatch) -> Any:
         monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
         client = Mock()
-        client.messages.create.side_effect = self.respond
+        client.messages.stream = None
+        client.messages.create.side_effect = self._messages_respond
         with patch(
             "praval.providers.anthropic.anthropic.Anthropic", return_value=client
         ):
             return AnthropicProvider(
                 AgentConfig(provider="anthropic", model=self.model, max_tokens=100)
             )
+
+    def _messages_respond(self, **params: Any) -> Any:
+        response = self.respond(**params)
+        if not params.get("stream"):
+            return response
+        events: List[Dict[str, Any]] = []
+        for idx, block in enumerate(response.content):
+            if block.get("type") == "text":
+                events.append(
+                    {
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "text_delta", "text": block["text"]},
+                    }
+                )
+            elif block.get("type") == "tool_use":
+                events.append(
+                    {
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": block["id"],
+                            "name": block["name"],
+                            "input": {},
+                        },
+                    }
+                )
+                events.append(
+                    {
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": json.dumps(block.get("input") or {}),
+                        },
+                    }
+                )
+        resp_usage = getattr(response, "usage", None)
+        if resp_usage is not None:
+            events.append({"type": "message_delta", "usage": resp_usage})
+        return iter(events)
 
     def tool_turn(self, calls: List[Tuple[str, Dict[str, Any]]]) -> Any:
         blocks: List[Any] = [{"type": "text", "text": "Checking."}]
@@ -226,6 +309,7 @@ class GeminiHarness(Harness):
             AgentConfig(provider="gemini", model=self.model, base_url="http://test")
         )
         monkeypatch.setattr(provider, "_post_json", self._post_json)
+        monkeypatch.setattr(provider, "_post_stream", self._post_stream)
         return provider
 
     def _post_json(
@@ -233,6 +317,12 @@ class GeminiHarness(Harness):
     ) -> Dict[str, Any]:
         assert method == "generateContent"
         return self.respond(**payload)
+
+    def _post_stream(
+        self, method: str, payload: Dict[str, Any], *, timeout: Any = None
+    ) -> Any:
+        assert method == "streamGenerateContent"
+        return iter([self.respond(**payload)])
 
     def tool_turn(self, calls: List[Tuple[str, Dict[str, Any]]]) -> Any:
         parts: List[Dict[str, Any]] = [
