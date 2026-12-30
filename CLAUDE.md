@@ -150,25 +150,24 @@ These are enforced by tests (`tests/test_documentation_contracts.py`) and `scrip
 - The Sphinx build runs with `-W`: any warning fails CI.
 - User-facing changes go in `CHANGELOG.md` under `[Unreleased]` (Added / Changed / Fixed), and into the matching guide under `docs/sphinx/guide/`.
 
-## Branches, Commits and CI
+## Branches, Commits and CI/CD (Mac Studio Jenkins)
 
-- Work on a branch from `main`, never on `main`. Earlier work used `codex/<topic>`; v0.8.4 uses `release/v0.8.4` with feature branches merged into it.
+- Work on a branch from `main`, never on `main`. Earlier work used `codex/<topic>`; v0.8.4+ uses `release/v0.8.x` with feature branches merged into it.
 - Commit prefixes: `feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `chore:`, `build:`; `BREAKING CHANGE:` for incompatible changes. Keep commits focused by concern.
-- CI (`.github/workflows/ci.yml`) runs on PRs and pushes: tests on 3.10 to 3.14; quality (coverage, floors, typing, formatting, lint, notebooks, warning-free docs, release metadata, API surface); MCP contracts; reproducible package build; exact-wheel docs; wheel and install smoke tests; offline and service demos against the built wheel.
-- `live-demos.yml` is manually dispatched from trusted `main` with protected credentials.
+- **Required CI/CD system for Praval:** This repository uses **Mac Studio Jenkins (`$STUDIO_URL:8080`, job `praval-ci-cd`) exclusively** for both CI testing and CD releases — defined in `Jenkinsfile` and `ci/docker-compose.services.yml`, registered via `scripts/setup_jenkins_job.py`, and documented in `docs/jenkins-cicd.md`. Do **not** add, re-enable, or rely on GitHub Actions workflows (`.github/workflows/` is intentionally retired).
+- **CI workflow (testing & verification on Mac Studio):** Every candidate commit is tested through Mac Studio Jenkins: static quality (`black`, `isort`, `flake8`, `scripts/check_types.py` for 3.13 + 3.10, `check_release_metadata.py`, `check_api_surface.py`, notebooks); host tests with 90%+ coverage & per-file floors and MCP contracts; Linux Python 3.10 to 3.14 Docker matrix; reproducible wheel build; exact-wheel docs (`-W`) and install smoke tests (core, `observability`, `mcp`, `eval-ragas`); exact-wheel offline and Docker service demos; and Mac Studio Ollama/oMLX local-model certification.
 
-## Release Process
+## Release Process (Mac Studio Jenkins CD)
 
-`RELEASE.md` is authoritative; `CONTRIBUTING.md` holds the PR checklist. In short:
+`RELEASE.md` is authoritative; `CONTRIBUTING.md` holds the PR checklist. All Praval releases MUST go through the Mac Studio Jenkins CD workflow:
 
 1. One reviewable PR updates the version in `pyproject.toml`, `CHANGELOG.md`, `docs/releases/RELEASE_NOTES_X.Y.Z.md`, examples and current docs. `python scripts/check_release_metadata.py` validates them.
-2. Merge to `main`; `main` CI produces `praval-<commit>` (the sole wheel) and `praval-docs-<commit>` artifacts and runs the demo jobs.
-3. Optional live certification via `live-demos.yml`.
-4. Download the CI wheel into `dist/`, manifest and checksums into `evidence/`; verify with `shasum -c`, `twine check`, `scripts/validate_distribution.py`, `scripts/check_release_metadata.py --dist dist`.
-5. Upload only the named wheel with Twine (never `dist/*`), verify with `scripts/verify_pypi_wheel.py`, then tag `vX.Y.Z` on that exact commit. The tag workflow verifies the PyPI hash and creates the GitHub release.
-6. Prepare the `praval-ai` docs PR from the exact-wheel docs artifact; merge it only after PyPI serves the new version.
+2. Merge to `main` and run the **Mac Studio Jenkins CI workflow** (`praval-ci-cd` in `Jenkinsfile`) on that exact commit to verify all gates and archive the sole reproducible wheel, checksums, build manifest, and exact-wheel documentation artifact.
+3. Optional paid live provider certification can be run explicitly with real keys (`examples/certification/`).
+4. Execute the **Mac Studio Jenkins CD workflow** by running `praval-ci-cd` with `PUBLISH_TO_PYPI=true` (and `CREATE_GITHUB_RELEASE=true`) and approving the manual `input` gate — which verifies checksums, uploads only the single named wheel via `praval-pypi-token`, verifies the PyPI SHA-256 (`scripts/verify_pypi_wheel.py`) and clean-venv install, and creates the `vX.Y.Z` GitHub Release via `praval-github-token`. (Alternatively, download and verify that exact archived Jenkins wheel locally, upload only that named wheel with Twine, verify with `scripts/verify_pypi_wheel.py`, and create the `vX.Y.Z` release.)
+5. Prepare the `praval-ai` docs PR from the archived exact-wheel docs artifact; merge it only after PyPI serves the new version.
 
-Never rebuild locally and upload a different artifact. Any source change after the CI build needs a new CI artifact.
+Never rebuild locally and upload a different artifact. Any source change after the Jenkins CI build requires a new Jenkins CI run and artifact.
 
 ### Version semantics
 - **Major (X)**: breaking API changes

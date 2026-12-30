@@ -181,20 +181,21 @@ def test_ragas_dependency_scope_and_compatibility_bound():
 
 
 def test_ci_runs_the_exact_wheel_ragas_smoke():
-    workflow = Path(".github/workflows/ci.yml").read_text()
+    pipeline = Path("Jenkinsfile").read_text()
 
-    assert "extra: [minimal, mcp, eval-ragas]" in workflow
-    assert "smoke_install.py artifact/dist --extra eval-ragas" in workflow
+    assert "python scripts/smoke_install.py dist" in pipeline
+    assert "python scripts/smoke_install.py dist --extra mcp" in pipeline
+    assert "python scripts/smoke_install.py dist --extra eval-ragas" in pipeline
 
 
 def test_ci_matrix_has_bounded_test_and_job_timeouts():
     project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
-    workflow = Path(".github/workflows/ci.yml").read_text()
+    pipeline = Path("Jenkinsfile").read_text()
 
     assert "pytest-timeout>=2.3.1,<3" in project["optional-dependencies"]["dev"]
-    assert "timeout-minutes: 20" in workflow
-    assert "--timeout=60" in workflow
-    assert "--timeout-method=thread" in workflow
+    assert "timeout(time: 20, unit: 'MINUTES')" in pipeline
+    assert "--timeout=60" in pipeline
+    assert "--timeout-method=thread" in pipeline
 
 
 def _write_version_wheel(path: Path, version: str = "0.8.3") -> None:

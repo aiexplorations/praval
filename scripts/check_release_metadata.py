@@ -21,10 +21,11 @@ except ImportError:  # pragma: no cover - Python 3.9/3.10 compatibility
 CURRENT_SURFACES = (
     "README.md",
     "RELEASE.md",
+    "Jenkinsfile",
+    "ci",
     "src/praval",
     "scripts",
     "docs/sphinx",
-    ".github/workflows",
 )
 
 

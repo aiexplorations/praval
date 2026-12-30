@@ -65,11 +65,11 @@ model response, and round-trip speech. It writes media and sanitized JSON
 evidence to `PRAVAL_DEMO_REPORT_DIR`. It is not a persistent realtime audio
 session.
 
-## Optional all-provider workflow
+## Optional all-provider live certification
 
-The `live-demos.yml` workflow has `workflow_dispatch` as its only trigger. It
-runs from trusted `main` and uses the `live-demo` GitHub Environment. Configure
-these environment secrets:
+Paid all-provider checks are optional and run explicitly with real provider
+credentials (locally or on Mac Studio) rather than on every push. Configure
+these environment variables when running `examples/certification/live_provider_matrix.py`:
 
 - `OPENAI_API_KEY`
 - `ANTHROPIC_API_KEY`
@@ -80,8 +80,8 @@ these environment secrets:
 
 Configure the matching `PRAVAL_<PROVIDER>_MODEL` environment variables plus
 the OpenAI and Gemini embedding models, OpenAI transcription model, OpenAI TTS
-model, and TTS voice listed in the workflow. The workflow retrieves the
-successful CI wheel for the selected commit and never rebuilds it.
+model, and TTS voice as needed. Always certify against the exact wheel built
+by CI (`Jenkinsfile`) without rebuilding it.
 
 The report records the commit, wheel digest, installed version, provider and
 model matrix, durations, usage, sanitized failures, and hashes for generated

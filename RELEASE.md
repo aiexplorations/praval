@@ -24,15 +24,17 @@ python scripts/check_api_surface.py --report evidence/api-coverage.json
 
 ## Required and optional validation
 
-Normal CI is required. It tests Python 3.10 through 3.14, runs quality and
-coverage checks, builds exact-wheel documentation, and certifies offline and
-service-backed demos against the installed wheel.
+Mac Studio Jenkins (`$STUDIO_URL:8080`, defined in `Jenkinsfile`) is the
+authoritative CI/CD system. Normal CI tests Python 3.10 through 3.14 (via
+Docker containers on Mac Studio), runs quality and 90%+ coverage/floor checks,
+builds exact-wheel documentation, certifies offline and Docker service-backed
+demos against the built wheel, and optionally runs Mac Studio local-model
+certification (`examples/certification/local_model_profiles.py`).
 
-Paid live checks are optional. They are manually dispatched from trusted
-`main`, never from a push or pull request. They can exercise real provider
-models, model-generated HITL, multimodal input, embeddings, STT, and TTS. A
-developer can also run the OpenAI checks locally with their own keys by
-following the demo certification guide.
+Paid live checks are optional and run explicitly with real provider keys. They
+can exercise real provider models, model-generated HITL, multimodal input,
+embeddings, STT, and TTS. A developer can run the checks locally or on Mac
+Studio following the demo certification guide.
 
 Praval Research is optional downstream integration evidence. Its state does
 not block a framework patch release.
@@ -42,15 +44,17 @@ not block a framework patch release.
 1. Update the version, changelog, release notes, examples, and current docs in
    one reviewable PR.
 2. Merge the clean candidate commit to `main`.
-3. Let normal `main` CI pass and produce `praval-<commit>` and
-   `praval-docs-<commit>` artifacts.
-4. Confirm offline and service-backed demo jobs passed for that exact commit.
-5. Optionally dispatch `live-demos.yml` from `main` with protected credentials.
-6. Prepare the `praval-ai` PR from the exact-wheel docs artifact. Do not merge
-   it while PyPI still reports the prior version.
-7. Download the successful `praval-<commit>` artifact. Keep its wheel under
-   `dist/` and its manifest and checksum under `evidence/`.
-8. Verify the downloaded hash and distribution:
+3. Run the `praval-ci-cd` pipeline on Mac Studio Jenkins (`$STUDIO_URL:8080`)
+   for that exact `main` commit and verify all stages pass (host tests + 90%+
+   coverage & floors, Linux Python 3.10–3.14 matrix, reproducible wheel build,
+   wheel smoke tests including `eval-ragas`, exact-wheel docs, offline demos,
+   Docker service demos, and Mac Studio local-model certification).
+4. Prepare the `praval-ai` PR from the archived exact-wheel docs artifact. Do
+   not merge it while PyPI still reports the prior version.
+5. Either use Jenkins's manually gated release stage (`PUBLISH_TO_PYPI=true`
+   and `CREATE_GITHUB_RELEASE=true`), or download the archived Jenkins wheel
+   into `dist/` and its manifest and checksum into `evidence/` and verify
+   locally:
 
    ```bash
    (cd dist && shasum -a 256 -c ../evidence/SHA256SUMS)
@@ -59,26 +63,26 @@ not block a framework patch release.
    python scripts/check_release_metadata.py --dist dist
    ```
 
-9. Upload only the named wheel. Do not use a wildcard:
+6. Upload only the named wheel. Do not use a wildcard:
 
    ```bash
    twine upload dist/praval-0.8.5-py3-none-any.whl
    ```
 
-10. Verify that PyPI serves the exact CI hash:
+7. Verify that PyPI serves the exact CI hash:
 
-    ```bash
-    python scripts/verify_pypi_wheel.py \
-      evidence/build-manifest.json \
-      --version 0.8.5
-    ```
+   ```bash
+   python scripts/verify_pypi_wheel.py \
+     evidence/build-manifest.json \
+     --version 0.8.5
+   ```
 
-11. Create `v0.8.5` on the exact tested `main` commit and push the tag only
-    after every gate in the v0.8.5 plan passes.
-12. The tag workflow retrieves the prior CI artifacts, verifies the tag,
-    documentation provenance, and PyPI wheel hash, then creates the GitHub
-    release with the same wheel and evidence.
-13. Merge the prepared `praval-ai` PR and verify the production site.
+8. Create the GitHub Release and push tag `v0.8.5` on the exact tested `main`
+   commit only after every gate in the v0.8.5 plan passes (either automatically
+   via Jenkins `CREATE_GITHUB_RELEASE=true` or with `gh release create`),
+   attaching the exact verified wheel, `SHA256SUMS`, `build-manifest.json`,
+   `documentation-manifest.json`, and `RELEASE_NOTES_0.8.5.md`.
+9. Merge the prepared `praval-ai` PR and verify the production site.
 
 Any source change after the CI build requires a new CI artifact. Do not rebuild
 locally and upload a different wheel under the same release plan.

@@ -40,8 +40,10 @@ Short form of `CLAUDE.md`, which has the full detail. Keep the two in sync: a pr
 - Prefixes: `feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `chore:`, `build:`; `BREAKING CHANGE:` for incompatible changes.
 - PRs: summary, risk notes, test evidence, migration notes for behaviour changes; checklist in `CONTRIBUTING.md`.
 
-## Release
-- `RELEASE.md` is authoritative. The only artifact released is the wheel built by `main` CI: download it, verify it, upload that named wheel with Twine, verify it on PyPI, then tag the exact commit. Never rebuild or upload a different local artifact.
+## CI/CD and Release (Mac Studio Jenkins)
+- **Required for Praval:** All CI testing and CD releases for this repository MUST use the **Mac Studio Jenkins CI/CD workflows** (`$STUDIO_URL:8080`, job `praval-ci-cd`, defined in `Jenkinsfile` + `ci/docker-compose.services.yml`, registered with `scripts/setup_jenkins_job.py`, see `docs/jenkins-cicd.md`). Do **not** add or rely on GitHub Actions workflows (`.github/workflows/` is intentionally retired).
+- **CI workflow (testing):** Run full validation on Mac Studio Jenkins — static quality/typing/metadata, host pytest + 90% coverage & floors, MCP contracts, Linux Python 3.10–3.14 Docker matrix, reproducible wheel build, exact-wheel smoke/docs/offline demos, Docker service demos, and Mac Studio Ollama/oMLX local-model certification.
+- **CD workflow (release):** `RELEASE.md` is authoritative. Mac Studio Jenkins builds the sole authoritative release wheel. Release through the gated Jenkins CD stage (`PUBLISH_TO_PYPI=true`, `CREATE_GITHUB_RELEASE=true`, manual approval) — or download and verify that exact archived Jenkins wheel, upload only that named wheel with Twine, verify it on PyPI, and tag the exact commit. Never rebuild locally and upload a different artifact.
 
 ## Optional Dependencies
 - Extras: `memory`, `secure`, `storage`, `pdf`, `mcp`, `observability`, `eval-ragas`, `notebooks`, `docs`, `all`, `dev`.
