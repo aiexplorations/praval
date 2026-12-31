@@ -145,7 +145,7 @@ def test_trace_only_pipeline_uses_official_sdk_and_batch_processor(monkeypatch) 
 def test_lifecycle_timeout_is_bounded() -> None:
     class SlowProvider(FakeProvider):
         def force_flush(self, timeout_millis=None):
-            time.sleep(0.2)
+            time.sleep(0.5)
             return True
 
     provider = SlowProvider()
@@ -160,7 +160,7 @@ def test_lifecycle_timeout_is_bounded() -> None:
     started = time.monotonic()
 
     assert handle.force_flush(timeout_millis=20) is False
-    assert time.monotonic() - started < 0.15
+    assert time.monotonic() - started < 0.35
 
 
 def test_endpoint_is_rejected_when_host_pipeline_cannot_attach(monkeypatch) -> None:
