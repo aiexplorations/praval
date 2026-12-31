@@ -320,20 +320,26 @@ python scripts/run_notebooks.py \
                 timeout(time: 25, unit: 'MINUTES')
             }
             environment {
+                CI_POSTGRES_PORT = '15432'
+                CI_REDIS_PORT = '16379'
+                CI_RABBITMQ_PORT = '15672'
+                CI_QDRANT_PORT = '16333'
+                CI_MINIO_PORT = '19000'
+                CI_OTLP_PORT = '14318'
                 POSTGRES_HOST = '127.0.0.1'
-                POSTGRES_PORT = '5432'
+                POSTGRES_PORT = '15432'
                 POSTGRES_DB = 'praval'
                 POSTGRES_USER = 'praval'
                 POSTGRES_PASSWORD = 'praval-certification'
                 REDIS_HOST = '127.0.0.1'
-                REDIS_PORT = '6379'
-                MINIO_ENDPOINT = 'http://127.0.0.1:9000'
+                REDIS_PORT = '16379'
+                MINIO_ENDPOINT = 'http://127.0.0.1:19000'
                 MINIO_ACCESS_KEY = 'pravalminio'
                 MINIO_SECRET_KEY = 'pravalminio-certification'
                 AWS_EC2_METADATA_DISABLED = 'true'
-                QDRANT_URL = 'http://127.0.0.1:6333'
-                RABBITMQ_URL = 'amqp://guest:guest@127.0.0.1:5672/'
-                OTLP_HTTP_ENDPOINT = 'http://127.0.0.1:4318/v1/traces'
+                QDRANT_URL = 'http://127.0.0.1:16333'
+                RABBITMQ_URL = 'amqp://guest:guest@127.0.0.1:15672/'
+                OTLP_HTTP_ENDPOINT = 'http://127.0.0.1:14318/v1/traces'
             }
             steps {
                 sh '''#!/usr/bin/env bash
@@ -346,9 +352,9 @@ trap cleanup EXIT
 docker compose -f ci/docker-compose.services.yml up -d --build --wait
 
 for attempt in {1..30}; do
-    if curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null && \
-       curl -fsS http://127.0.0.1:6333/readyz >/dev/null && \
-       [[ "$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:4318/ 2>/dev/null || true)" != "000" ]]; then
+    if curl -fsS "http://127.0.0.1:${CI_MINIO_PORT}/minio/health/live" >/dev/null && \
+       curl -fsS "http://127.0.0.1:${CI_QDRANT_PORT}/readyz" >/dev/null && \
+       [[ "$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CI_OTLP_PORT}/" 2>/dev/null || true)" != "000" ]]; then
         break
     fi
     if [[ "$attempt" == "30" ]]; then

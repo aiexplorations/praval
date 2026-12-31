@@ -9,7 +9,7 @@ services:
       POSTGRES_USER: praval
       POSTGRES_PASSWORD: praval-certification
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${CI_POSTGRES_PORT:-15432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U praval -d praval"]
       interval: 5s
@@ -23,7 +23,7 @@ services:
   redis:
     image: redis:7.4.1-alpine
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${CI_REDIS_PORT:-16379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -37,7 +37,7 @@ services:
   rabbitmq:
     image: rabbitmq:3.13.7-management-alpine
     ports:
-      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:${CI_RABBITMQ_PORT:-15672}:5672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
@@ -51,13 +51,14 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.12.4
     ports:
-      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:${CI_QDRANT_PORT:-16333}:6333"
     deploy:
       resources:
         limits:
           memory: 512M
 
   minio:
+    image: praval-ci-minio:local
     build:
       context: ../.github
       dockerfile: minio-ci.Dockerfile
@@ -66,7 +67,7 @@ services:
       MINIO_ROOT_USER: pravalminio
       MINIO_ROOT_PASSWORD: pravalminio-certification
     ports:
-      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:${CI_MINIO_PORT:-19000}:9000"
     deploy:
       resources:
         limits:
@@ -78,7 +79,7 @@ services:
     volumes:
       - ../.github/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
     ports:
-      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:${CI_OTLP_PORT:-14318}:4318"
     deploy:
       resources:
         limits:
