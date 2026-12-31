@@ -35,6 +35,8 @@ dependencies = [
     "openai>=1.0.0",
     "anthropic>=0.8.0",
     "cohere>=4.0.0",
+    # Native async HTTP client for Gemini and Ollama native providers
+    "aiohttp>=3.9.0",
     # Configuration and validation
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
