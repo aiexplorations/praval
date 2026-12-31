@@ -11,6 +11,27 @@ import pytest_asyncio
 from praval.eval import PostgresEvaluationStore
 
 
+def _is_docker_unavailable(exc: BaseException) -> bool:
+    """Return True when testcontainers cannot reach a Docker daemon."""
+    current: BaseException | None = exc
+    while current is not None:
+        module = current.__class__.__module__
+        name = current.__class__.__name__
+        message = str(current).lower()
+        if isinstance(current, (PermissionError, FileNotFoundError)):
+            return True
+        if module.startswith("docker.") and name.endswith("Exception"):
+            return True
+        if (
+            "error while fetching server api version" in message
+            or "docker" in message
+            or "permission denied" in message
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 @pytest.fixture(scope="session")
 def eval_postgres_dsn() -> Iterator[str]:
     if sys.gettrace() is not None:
@@ -23,8 +44,8 @@ def eval_postgres_dsn() -> Iterator[str]:
     except ImportError:
         pytest.skip("testcontainers[postgres] is not installed")
 
-    container = PostgresContainer("postgres:15")
     try:
+        container = PostgresContainer("postgres:15")
         with container as postgres:
             host = postgres.get_container_host_ip()
             port = postgres.get_exposed_port(5432)
@@ -33,8 +54,7 @@ def eval_postgres_dsn() -> Iterator[str]:
                 f"{host}:{port}/{postgres.dbname}?sslmode=disable"
             )
     except Exception as exc:
-        message = str(exc).lower()
-        if "docker" in message or "permission denied" in message:
+        if _is_docker_unavailable(exc):
             pytest.skip(f"Docker is unavailable for PostgreSQL tests: {exc}")
         raise
 
