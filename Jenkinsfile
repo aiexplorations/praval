@@ -214,20 +214,26 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
 fi
 docker run --rm \
   -v "${WORKSPACE}:/workspace:ro" \
+  -v "praval-pip-cache:/cache/pip" \
+  -e PIP_CACHE_DIR=/cache/pip \
   -w /tmp/praval-src \
   "python:${pyVer}-slim" \
   bash -euo pipefail -c '
     apt-get update -qq && apt-get install -y -qq --no-install-recommends git build-essential >/dev/null
     cp -a /workspace/. /tmp/praval-src/
     rm -rf /tmp/praval-src/.jenkins-venv /tmp/praval-src/venv
-    python -m pip install --no-cache-dir -q -e ".[dev,mcp,secure]"
-    pytest tests/ \
-      --ignore=tests/test_arxiv_downloader.py \
-      --ignore=tests/test_message_filtering.py \
-      --ignore=tests/test_venturelens_demo.py \
-      --timeout=60 \
-      --timeout-method=thread \
-      -q
+    python -m pip install -q -e ".[dev,mcp,secure]"
+    useradd -m ciuser
+    chown -R ciuser:ciuser /tmp/praval-src
+    su -s /bin/bash ciuser -c "
+      pytest tests/ \
+        --ignore=tests/test_arxiv_downloader.py \
+        --ignore=tests/test_message_filtering.py \
+        --ignore=tests/test_venturelens_demo.py \
+        --timeout=60 \
+        --timeout-method=thread \
+        -q
+    "
   '
 """
                         }
